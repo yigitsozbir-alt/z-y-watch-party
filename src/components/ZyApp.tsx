@@ -100,7 +100,7 @@ export default function ZyApp() {
             <p className="mt-2">
               Supabase bağlantı bilgileri bu derlemede yok. Vercel ortam değişkenlerine{" "}
               <code className="text-wine-300">NEXT_PUBLIC_SUPABASE_URL</code> ve{" "}
-              <code className="text-wine-300">NEXT_PUBLIC_SUPABASE_ANON_KEY</code> ekleyip yeniden dağıtın.
+              <code className="break-all text-wine-300">NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY</code> ekleyip yeniden dağıtın.
             </p>
           </div>
         )}

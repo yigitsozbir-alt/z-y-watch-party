@@ -23,8 +23,9 @@ export const MEMBERS: Record<Slot, { name: string; initial: string; dative: stri
 };
 
 export const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
+// Publishable key first: Supabase retires the legacy anon key at the end of 2026.
 export const SUPABASE_ANON_KEY =
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || "";
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 
 /** Local test build: fake YouTube player + in-browser transport. Never set this in production. */
 export const TEST_MODE = process.env.NEXT_PUBLIC_ZY_TEST_MODE === "1";

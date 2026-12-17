@@ -52,20 +52,40 @@ oynatma olaylarını, sohbeti ve tepkileri taşır.
 
 ### 1. Supabase
 
-1. [supabase.com](https://supabase.com) → yeni proje (bölge olarak size yakın olanı seçin, ör. Frankfurt).
-2. **SQL Editor** → `supabase/migrations/20261217150000_zy_init.sql` dosyasının tamamını yapıştırıp çalıştırın.
-   (CLI kullanıyorsanız: `supabase link` sonra `supabase db push`.)
-3. **Authentication → Users → Add user → Create new user**, iki kez:
-   - `yigit@zy.example.com` — şifre: Yiğit'in erişim kodu — **Auto Confirm User** işaretli
-   - `zumra@zy.example.com` — şifre: Zümra'nın erişim kodu — **Auto Confirm User** işaretli
+1. [supabase.com](https://supabase.com) → yeni proje (bölge olarak size yakın olanı seçin, ör. Central EU / Frankfurt).
+   Ücretsiz planda, sahibi ya da yöneticisi olduğunuz tüm organizasyonlarda toplam **2 aktif proje**
+   sınırı vardır (duraklatılmış projeler sayılmaz). Ücretsiz projeler 7 gün boyunca az kullanılırsa
+   duraklatılır; panelden **Resume project** ile yeniden açılır.
+2. **İki giriş adresini seçin.** Supabase Auth `example.com` gibi örnek/test alan adlarını kabul etmez
+   (*"Example and test domains are currently not supported"*), bu yüzden koddaki varsayılan
+   `yigit@zy.example.com` / `zumra@zy.example.com` gerçek projede çalışmaz. Gerçek alan adlı iki adres
+   kullanın (uygulama hiç e-posta göndermez). Adresler sayfanın JavaScript'inde görünür; bu iş için
+   ayrı adresler tercih edin. Aynı iki adres **üç yerde** aynı olmalı: `room_members` tablosu,
+   Supabase Auth kullanıcıları ve `NEXT_PUBLIC_ZY_YIGIT_EMAIL` / `NEXT_PUBLIC_ZY_ZUMRA_EMAIL`.
+3. **SQL Editor** → `supabase/migrations/20261217150000_zy_init.sql` dosyasının tamamını yapıştırın,
+   `room_members` ekleme satırındaki iki adresi kendi adreslerinizle değiştirip çalıştırın.
+   (CLI kullanıyorsanız: `supabase link` sonra `supabase db push`.) Adresleri değiştirmeden
+   çalıştırdıysanız SQL Editor'da düzeltin:
+
+   ```sql
+   update public.room_members set email = 'YIGIT_ADRESI' where room_id = 'zy' and slot = 'yigit';
+   update public.room_members set email = 'ZUMRA_ADRESI' where room_id = 'zy' and slot = 'zumra';
+   ```
+4. **Authentication → Users → Add user → Create new user**, iki kez:
+   - Yiğit'in adresi — şifre: Yiğit'in erişim kodu — **Auto Confirm User** işaretli
+   - Zümra'nın adresi — şifre: Zümra'nın erişim kodu — **Auto Confirm User** işaretli
 
    Erişim kodu en az 6 karakter olmalı; tahmin edilemeyecek, 10+ karakterlik bir şey seçin.
-   `zy.example.com` gerçek bir alan adı değildir, e-posta gönderilmez; kodu değiştirmek için
-   aynı ekrandan şifreyi güncellemeniz yeterli. Gerçek e-posta kullanmak isterseniz
-   `room_members` tablosundaki adresleri ve aşağıdaki isteğe bağlı ortam değişkenlerini de değiştirin.
-4. **Authentication → Sign In / Providers**: *Allow new users to sign up* → **kapalı**.
-5. **Realtime → Settings**: *Allow public access* → **kapalı** (yalnızca özel kanallar çalışsın).
-6. **Project Settings → API**: Project URL ve anon (ya da publishable) anahtarı kopyalayın.
+   Kodu değiştirmek için aynı ekrandan şifreyi güncellemeniz yeterli.
+5. **Authentication → Sign In / Providers**: yeni kullanıcı kaydına izin veren ayar
+   (*Allow new users to sign up*) → **kapalı**.
+6. **Realtime → Settings**: *Allow public access* → **kapalı** (yalnızca özel kanallar çalışsın).
+7. **Project Settings → API Keys**: Project URL ve **publishable** anahtarı (`sb_publishable_...`)
+   kopyalayın. Eski `anon` anahtarı yalnızca 2026 sonuna kadar çalışır; yeni kurulumda kullanmayın.
+8. **Advisors → Security Advisor**'a bakın. `zy_my_slot`, `zy_is_member`, `zy_whoami`, `zy_touch`
+   için "SECURITY DEFINER fonksiyonu oturum açmış kullanıcı çalıştırabilir" uyarısı çıkabilir: bilinçli,
+   her biri yalnızca çağıranın kendi üyeliğini okur ya da günceller. Başka bir uyarı çıkarsa yayına
+   almadan önce bakın.
 
 ### 2. Ortam değişkenleri
 
@@ -74,11 +94,13 @@ oynatma olaylarını, sohbeti ve tepkileri taşır.
 | Değişken | Zorunlu | Açıklama |
 |---|---|---|
 | `NEXT_PUBLIC_SUPABASE_URL` | evet | `https://<ref>.supabase.co` |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | evet* | anon anahtar (*ya da `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`) |
-| `NEXT_PUBLIC_ZY_YIGIT_EMAIL` | hayır | varsayılan `yigit@zy.example.com` |
-| `NEXT_PUBLIC_ZY_ZUMRA_EMAIL` | hayır | varsayılan `zumra@zy.example.com` |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | evet | publishable anahtar (`sb_publishable_...`) |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | hayır | eski anon anahtar; yalnızca publishable yoksa okunur (2026 sonunda kalkıyor) |
+| `NEXT_PUBLIC_ZY_YIGIT_EMAIL` | evet* | Yiğit'in giriş adresi (*yoksa `example.com` varsayılanı kullanılır, gerçek projede çalışmaz) |
+| `NEXT_PUBLIC_ZY_ZUMRA_EMAIL` | evet* | Zümra'nın giriş adresi |
 
-Değişkenler yoksa uygulama "Yapılandırma eksik" ekranı gösterir.
+Değişkenler derleme sırasında sayfaya gömülür: Vercel'de **ilk dağıtımdan önce** ekleyin, sonradan
+değiştirirseniz yeniden dağıtın. Değişkenler yoksa uygulama "Yapılandırma eksik" ekranı gösterir.
 
 ### 3. Yerelde çalıştırma
 
@@ -94,9 +116,13 @@ Aynı Wi-Fi'deki telefondan denemek için: `npm run dev -- -H 0.0.0.0` ve telefo
 ### 4. Vercel'e dağıtım
 
 1. Vercel → **Add New → Project** → bu GitHub deposunu içe aktarın (Framework: Next.js, ayarlar varsayılan).
-2. **Environment Variables**: yukarıdaki değişkenleri ekleyin (Production + Preview).
-3. **Deploy**. Node 20.9 veya üstü gerekir (Vercel varsayılanı uygundur).
-4. İsteğe bağlı: Supabase → Authentication → URL Configuration → *Site URL* olarak Vercel adresini yazın.
+2. **Environment Variables**: yukarıdaki değişkenleri ekleyin (Production + Preview), Deploy'dan **önce**.
+3. **Deploy**. Node sürümü `package.json` içinde `22.x` olarak sabittir; Vercel onu kullanır.
+4. Vercel üretim adresini `main` dalından kurar: bu çalışma `main`'e birleştirilmiş olmalı
+   (ya da Vercel'de üretim dalını değiştirin).
+5. Önizleme adresleri, Vercel'in *Deployment Protection* ayarı açıksa Vercel girişi ister;
+   telefonlarda üretim adresini kullanın.
+6. İsteğe bağlı: Supabase → Authentication → URL Configuration → *Site URL* olarak Vercel adresini yazın.
 
 Telefonda: Safari'de Vercel adresini açın → kişinizi seçin → erişim kodunu girin.
 Paylaş → *Ana Ekrana Ekle* ile uygulama gibi açılır.
@@ -123,5 +149,7 @@ npm run test:db          # RLS / yetki testleri — yalnızca BOŞ, yerel bir Po
   öykünmesiyle, sahte oynatıcı ve sahte arka uçla çalıştı; SQL, Supabase'in auth/realtime
   şemalarını taklit eden yerel PostgreSQL 16'da doğrulandı.
 - Bazı videoların sahibi gömülü oynatmayı kapatır (YouTube hata 101/150); uygulama bunu söyler.
+- Ücretsiz Supabase projesi 7 gün az kullanılırsa duraklatılır; o zaman giriş yapılamaz, panelden
+  yeniden açmak gerekir.
 - iOS, otomatik oynatmaya izin vermezse ilk oynatma için bir dokunuş gerekir.
 - iOS arka plandaki sekmede videoyu durdurur; uygulamaya dönünce oda konumuna geri senkronlanır.
