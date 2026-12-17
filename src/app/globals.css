@@ -1,0 +1,247 @@
+@import "tailwindcss";
+
+@theme {
+  --color-night-950: #04050a;
+  --color-night-900: #080b16;
+  --color-night-850: #0c1120;
+  --color-night-800: #10162a;
+  --color-night-700: #18203a;
+  --color-night-600: #242d4b;
+
+  --color-wine-950: #2a0611;
+  --color-wine-900: #470b1d;
+  --color-wine-800: #66102b;
+  --color-wine-700: #85163a;
+  --color-wine-600: #a11e47;
+  --color-wine-500: #be3159;
+  --color-wine-400: #d6577b;
+  --color-wine-300: #ea8ba5;
+  --color-wine-200: #f6c3d1;
+
+  --color-ivory: #f5efe8;
+  --color-mist: #a6aec4;
+  --color-dusk: #6f7894;
+
+  --font-display: var(--font-cormorant), "Times New Roman", serif;
+  --font-sans: var(--font-manrope), ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+:root {
+  color-scheme: dark;
+  --app-h: 100dvh;
+  --app-top: 0px;
+}
+
+html,
+body {
+  background: var(--color-night-950);
+  color: var(--color-ivory);
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  font-family: var(--font-sans);
+  overscroll-behavior: none;
+}
+
+/* Cinematic backdrop: a wine glow from above, night blue from below. */
+.zy-backdrop {
+  background:
+    radial-gradient(120% 60% at 50% -10%, rgb(133 22 58 / 0.42) 0%, rgb(133 22 58 / 0) 60%),
+    radial-gradient(90% 50% at 50% 110%, rgb(24 32 58 / 0.9) 0%, rgb(24 32 58 / 0) 70%),
+    var(--color-night-950);
+}
+
+/* The room is pinned to the *visual* viewport so the iOS keyboard never hides the composer. */
+.zy-app {
+  position: fixed;
+  inset-inline: 0;
+  top: 0;
+  height: var(--app-h);
+  transform: translate3d(0, var(--app-top), 0);
+}
+
+.zy-safe-top {
+  padding-top: max(0.5rem, env(safe-area-inset-top));
+}
+.zy-safe-bottom {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+.zy-kb-open .zy-safe-bottom {
+  padding-bottom: 0.5rem;
+}
+
+/* ---------- motion ---------- */
+@keyframes zy-heartbeat {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  14% {
+    transform: scale(1.12);
+  }
+  28% {
+    transform: scale(1);
+  }
+  42% {
+    transform: scale(1.07);
+  }
+  70% {
+    transform: scale(1);
+  }
+}
+.zy-heartbeat {
+  display: inline-block;
+  transform-origin: 50% 60%;
+  animation: zy-heartbeat 2.4s ease-in-out infinite;
+}
+
+@keyframes zy-float-heart {
+  0% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: var(--o, 0.16);
+  }
+  85% {
+    opacity: var(--o, 0.16);
+  }
+  100% {
+    transform: translate3d(var(--dx, 0px), -115vh, 0) rotate(var(--rot, 12deg));
+    opacity: 0;
+  }
+}
+.zy-float-heart {
+  position: absolute;
+  bottom: -40px;
+  animation: zy-float-heart var(--dur, 18s) linear infinite;
+  animation-delay: var(--delay, 0s);
+  will-change: transform, opacity;
+}
+
+@keyframes zy-rise {
+  0% {
+    transform: translate3d(-50%, 0, 0) scale(0.5);
+    opacity: 0;
+  }
+  12% {
+    transform: translate3d(-50%, -14px, 0) scale(1.15);
+    opacity: 1;
+  }
+  70% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(calc(-50% + var(--sway, 0px)), -190px, 0) scale(1);
+    opacity: 0;
+  }
+}
+.zy-rise {
+  position: absolute;
+  bottom: 12%;
+  animation: zy-rise 2.6s cubic-bezier(0.22, 0.8, 0.3, 1) forwards;
+  will-change: transform, opacity;
+  pointer-events: none;
+}
+
+@keyframes zy-fade-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.zy-fade-up {
+  animation: zy-fade-up 0.5s cubic-bezier(0.22, 0.8, 0.3, 1) both;
+}
+
+@keyframes zy-pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+.zy-pulse-dot {
+  animation: zy-pulse-dot 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zy-heartbeat,
+  .zy-pulse-dot {
+    animation: none !important;
+  }
+  .zy-float-heart {
+    display: none;
+  }
+  .zy-rise {
+    animation-duration: 1.2s;
+  }
+}
+
+/* ---------- seek bar ---------- */
+.zy-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 28px;
+  background: transparent;
+  touch-action: none;
+}
+.zy-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--color-wine-400) 0%,
+    var(--color-wine-400) var(--pct, 0%),
+    rgb(255 255 255 / 0.14) var(--pct, 0%)
+  );
+}
+.zy-range::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.14);
+}
+.zy-range::-moz-range-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--color-wine-400);
+}
+.zy-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border-radius: 999px;
+  background: var(--color-ivory);
+  box-shadow: 0 0 0 4px rgb(214 87 123 / 0.25);
+}
+.zy-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--color-ivory);
+}
+.zy-range:disabled {
+  opacity: 0.4;
+}
+
+.zy-scroll-x {
+  scrollbar-width: none;
+}
+.zy-scroll-x::-webkit-scrollbar {
+  display: none;
+}
+.zy-scroll-y {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(255 255 255 / 0.12) transparent;
+}
