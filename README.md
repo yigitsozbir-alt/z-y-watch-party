@@ -144,10 +144,15 @@ npm run test:db          # RLS / yetki testleri — yalnızca BOŞ, yerel bir Po
 
 ## Bilinen sınırlar
 
-- Gerçek iPhone / Safari, gerçek YouTube ve gerçek bir Supabase projesiyle henüz denenmedi
-  (geliştirme ortamında bu servislere erişim yoktu). Uçtan uca testler Chromium'da iPhone 13
-  öykünmesiyle, sahte oynatıcı ve sahte arka uçla çalıştı; SQL, Supabase'in auth/realtime
-  şemalarını taklit eden yerel PostgreSQL 16'da doğrulandı.
+- Gerçek iPhone / Safari, gerçek YouTube oynatımı ve supabase.com'daki bir projeyle henüz
+  denenmedi. Uçtan uca testler Chromium'da iPhone 13 öykünmesiyle, sahte oynatıcı ve sahte arka
+  uçla çalıştı. Migration, RLS ve Realtime yetkilendirmesi ayrıca yerel Supabase yığınında
+  (`supabase start`: Postgres 17, Auth, PostgREST, Realtime) gerçek istemciyle doğrulandı; üretim
+  derlemesi bu yığına bağlanıp iki tarayıcıda giriş, çevrimiçi durumu, sohbet, tepki, yenileme ve
+  yeniden bağlanma denendi. Video akışına o ortamdan erişilemediği için oynatmanın kendisi denenmedi.
+- Bağlantı aniden koparsa (uçak modu, tünel) karşı taraf yaklaşık 1 dakika daha "çevrimiçi"
+  görünebilir: Realtime sunucusu kopan bağlantıyı bu sürede fark eder. Sekme kapatılınca durum
+  hemen değişir (yerel yığında ölçüldü: ~60 sn ve ~0,1 sn).
 - Bazı videoların sahibi gömülü oynatmayı kapatır (YouTube hata 101/150); uygulama bunu söyler.
 - Ücretsiz Supabase projesi 7 gün az kullanılırsa duraklatılır; o zaman giriş yapılamaz, panelden
   yeniden açmak gerekir.
