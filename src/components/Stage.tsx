@@ -1,14 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { SyncEngine } from "@/lib/sync/engine";
-import {
-  createYouTubeAdapter,
-  describePlayerError,
-  loadYouTubeApi,
-  type YTPlayer,
-  type YouTubeAdapter,
-} from "@/lib/youtube-player";
+import { loadPlayerFactory } from "@/lib/media/players";
+import type { MediaKind, MediaPlayerAdapter } from "@/lib/media/types";
+import { PS, type SyncEngine } from "@/lib/sync/engine";
 import type { FloatingReaction } from "./useRoom";
 import VideoForm from "./VideoForm";
 
@@ -32,61 +27,45 @@ export default function Stage({
   const [apiAttempt, setApiAttempt] = useState(0);
   const titleRef = useRef(onTitle);
   const hasVideo = !!videoId;
+  // The room's videos are YouTube videos until its state stores other sources (multi-provider phase 2).
+  const kind: MediaKind | null = hasVideo ? "youtube" : null;
 
   useEffect(() => {
     titleRef.current = onTitle;
   }, [onTitle]);
 
-  // Create the YouTube player once, as soon as the room has a video.
+  // Create the player once, as soon as the room has a video.
   useEffect(() => {
     const host = hostRef.current;
-    if (!engine || !hasVideo || !host || !clockReady) return;
+    if (!engine || !kind || !host || !clockReady) return;
     let cancelled = false;
-    let player: YTPlayer | null = null;
-    let adapter: YouTubeAdapter | null = null;
+    let adapter: MediaPlayerAdapter | null = null;
 
-    loadYouTubeApi().then(
-      (YT) => {
+    loadPlayerFactory(kind).then(
+      (factory) => {
         if (cancelled) return;
         setApiError(null);
-        const mount = document.createElement("div");
-        host.replaceChildren(mount);
-        const first = engine.shared?.videoId ?? undefined;
-        player = new YT.Player(mount, {
-          width: "100%",
-          height: "100%",
-          videoId: first,
-          playerVars: {
-            playsinline: 1,
-            rel: 0,
-            controls: 1,
-            iv_load_policy: 3,
-            enablejsapi: 1,
-            origin: window.location.origin,
+        const first = engine.shared?.videoId;
+        adapter = factory.create(host, first ? { kind: "youtube", id: first } : null, {
+          onReady: () => {
+            if (cancelled || !adapter) return;
+            engine.attach(adapter);
+            const t = adapter.title();
+            if (t) titleRef.current(t, adapter.videoId());
           },
-          events: {
-            onReady: () => {
-              if (cancelled || !adapter) return;
-              adapter.markReady();
-              engine.attach(adapter);
+          onStateChange: (state) => {
+            if (cancelled || !adapter) return;
+            engine.onPlayerState(state);
+            if (state === PS.PLAYING || state === PS.CUED) {
+              setPlayerError(null);
               const t = adapter.title();
               if (t) titleRef.current(t, adapter.videoId());
-            },
-            onStateChange: (e) => {
-              if (cancelled || !adapter) return;
-              engine.onPlayerState(e.data);
-              if (e.data === 1 || e.data === 5) {
-                setPlayerError(null);
-                const t = adapter.title();
-                if (t) titleRef.current(t, adapter.videoId());
-              }
-            },
-            onError: (e) => {
-              if (!cancelled) setPlayerError({ video: adapter?.videoId() ?? null, text: describePlayerError(e.data) });
-            },
+            }
+          },
+          onError: (text) => {
+            if (!cancelled) setPlayerError({ video: adapter?.videoId() ?? null, text });
           },
         });
-        adapter = createYouTubeAdapter(player, first ?? null);
       },
       (err: Error) => {
         if (!cancelled) setApiError(err.message);
@@ -96,14 +75,10 @@ export default function Stage({
     return () => {
       cancelled = true;
       engine.detach();
-      try {
-        player?.destroy();
-      } catch {
-        /* already gone */
-      }
+      adapter?.destroy();
       host.replaceChildren();
     };
-  }, [engine, hasVideo, clockReady, apiAttempt]);
+  }, [engine, kind, clockReady, apiAttempt]);
 
   const errorText = playerError && playerError.video === videoId ? playerError.text : null;
 

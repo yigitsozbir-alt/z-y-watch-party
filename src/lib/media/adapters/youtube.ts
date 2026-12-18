@@ -1,6 +1,18 @@
 "use client";
 
-import type { PlayerAdapter } from "./sync/engine";
+/**
+ * YouTube, as a MediaPlayerAdapter (multi-provider plan, phase 1). The calls to the
+ * IFrame Player API are the ones the app made before the move, unchanged.
+ */
+
+import {
+  sourceKey,
+  type MediaPlayerAdapter,
+  type MediaPlayerEvents,
+  type MediaPlayerFactory,
+  type MediaSource,
+  type PlayerCapabilities,
+} from "../types";
 
 /** The subset of the YouTube IFrame Player API we use. */
 export interface YTPlayer {
@@ -51,7 +63,7 @@ export function loadYouTubeApi(): Promise<YTNamespace> {
 
   apiPromise = new Promise<YTNamespace>((resolve, reject) => {
     if (process.env.NEXT_PUBLIC_ZY_TEST_MODE === "1") {
-      import("./test-mode/fake-youtube").then(
+      import("../../test-mode/fake-youtube").then(
         (m) => {
           m.installFakeYouTube();
           resolve(window.YT!);
@@ -84,9 +96,12 @@ export function loadYouTubeApi(): Promise<YTNamespace> {
   return apiPromise;
 }
 
-export interface YouTubeAdapter extends PlayerAdapter {
+/** Full control, time and state events; the rate only comes in coarse steps, so no soft correction. */
+export const YOUTUBE_CAPS: PlayerCapabilities = Object.freeze({ control: true, time: true, events: true, rate: false });
+
+export interface YouTubeAdapter extends MediaPlayerAdapter {
+  readonly kind: "youtube";
   markReady(): void;
-  title(): string;
 }
 
 function safe<T>(fn: () => T, fallback: T): T {
@@ -100,17 +115,23 @@ function safe<T>(fn: () => T, fallback: T): T {
 export function createYouTubeAdapter(player: YTPlayer, initialId: string | null): YouTubeAdapter {
   let isReady = false;
   let id = initialId;
+  const load = (source: MediaSource, start: number, autoplay: boolean) => {
+    id = source.id;
+    const args = { videoId: source.id, startSeconds: Math.max(0, start) };
+    safe(() => (autoplay ? player.loadVideoById(args) : player.cueVideoById(args)), undefined);
+  };
   return {
+    kind: "youtube",
+    caps: YOUTUBE_CAPS,
     markReady() {
       isReady = true;
     },
     ready() {
       return isReady;
     },
+    load,
     loadVideo(videoId, start, autoplay) {
-      id = videoId;
-      const args = { videoId, startSeconds: Math.max(0, start) };
-      safe(() => (autoplay ? player.loadVideoById(args) : player.cueVideoById(args)), undefined);
+      load({ kind: "youtube", id: videoId }, start, autoplay);
     },
     play() {
       safe(() => player.playVideo(), undefined);
@@ -136,10 +157,63 @@ export function createYouTubeAdapter(player: YTPlayer, initialId: string | null)
     videoId() {
       return id;
     },
+    sourceKey() {
+      return id === null ? null : sourceKey({ kind: "youtube", id });
+    },
     title() {
       return safe(() => player.getVideoData?.()?.title ?? "", "");
     },
+    destroy() {
+      isReady = false;
+      safe(() => player.destroy(), undefined);
+    },
   };
+}
+
+/** Makes YouTube players with the loaded IFrame API (the options are the app's, unchanged). */
+export function youtubeFactory(YT: YTNamespace): MediaPlayerFactory {
+  return {
+    kind: "youtube",
+    caps: YOUTUBE_CAPS,
+    create(host: HTMLElement, source: MediaSource | null, events: MediaPlayerEvents): YouTubeAdapter {
+      const mount = host.ownerDocument.createElement("div");
+      host.replaceChildren(mount);
+      const first = source?.id;
+      // Nothing is reported before the adapter exists (the API calls back only once its iframe loaded).
+      let adapter: YouTubeAdapter | null = null;
+      const player = new YT.Player(mount, {
+        width: "100%",
+        height: "100%",
+        videoId: first,
+        playerVars: {
+          playsinline: 1,
+          rel: 0,
+          controls: 1,
+          iv_load_policy: 3,
+          enablejsapi: 1,
+          origin: window.location.origin,
+        },
+        events: {
+          onReady: () => {
+            if (!adapter) return;
+            adapter.markReady();
+            events.onReady();
+          },
+          onStateChange: (e) => {
+            if (adapter) events.onStateChange(e.data);
+          },
+          onError: (e) => events.onError(describePlayerError(e.data)),
+        },
+      });
+      adapter = createYouTubeAdapter(player, first ?? null);
+      return adapter;
+    },
+  };
+}
+
+/** Loads the IFrame API once (the fake player in test builds) and returns the factory. */
+export function loadYouTubeFactory(): Promise<MediaPlayerFactory> {
+  return loadYouTubeApi().then(youtubeFactory);
 }
 
 export function describePlayerError(code: number): string {

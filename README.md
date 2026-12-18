@@ -19,6 +19,7 @@ oynatma olaylarını, sohbeti ve tepkileri taşır.
 |---|---|
 | Senkron motoru (çerçeveden bağımsız, birim testli) | `src/lib/sync/engine.ts` |
 | Supabase bağlantısı (Auth, özel Realtime kanalı, kalıcı durum) | `src/lib/supabase-backend.ts` |
+| Oynatıcı sözleşmesi (`MediaPlayerAdapter`) ve YouTube oynatıcısı | `src/lib/media/` |
 | Veritabanı, RLS, Realtime yetkileri | `supabase/migrations/20261217150000_zy_init.sql` |
 | Ekranlar | `src/components/*` |
 | Gecikme ölçümü (`?debug=1`) | `src/lib/debug/measure.ts`, `src/components/DebugPanel.tsx` |

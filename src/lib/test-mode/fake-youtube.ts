@@ -10,7 +10,7 @@
  * Clicking the fake player toggles playback like tapping YouTube's own controls.
  */
 
-import type { YTNamespace, YTPlayer } from "../youtube-player";
+import type { YTNamespace, YTPlayer } from "../media/adapters/youtube";
 
 const S = { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 };
 const DURATION = 600;
