@@ -138,6 +138,7 @@ function createTransport(member: Member, device: string): RoomTransport {
       .on("broadcast", { event: "chat" }, (m) => h.onChat(m.payload))
       .on("broadcast", { event: "reaction" }, (m) => h.onReaction(m.payload))
       .on("broadcast", { event: "hello" }, (m) => h.onHello(m.payload))
+      .on("broadcast", { event: "dbg" }, (m) => h.onDebug(m.payload))
       .on("presence", { event: "sync" }, () => h.onPresence(readPresence(ch)))
       .subscribe((status) => {
         if (channel !== ch || closed) return;
@@ -198,6 +199,7 @@ function createTransport(member: Member, device: string): RoomTransport {
     sendChat: (m) => send("chat", m),
     sendReaction: (r) => send("reaction", r),
     sendHello: () => send("hello", { slot: member.slot, device }),
+    sendDebug: (m) => send("dbg", m),
 
     async loadState(): Promise<PlaybackState | null> {
       const { data, error } = await sb()

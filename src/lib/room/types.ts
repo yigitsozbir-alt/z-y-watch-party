@@ -1,4 +1,5 @@
 import type { Slot } from "../config";
+import type { DebugMessage } from "../debug/measure";
 import type { PlaybackState } from "../sync/engine";
 
 export type ConnectionStatus = "connecting" | "online" | "reconnecting" | "offline";
@@ -44,6 +45,8 @@ export interface TransportHandlers {
   onReaction(payload: unknown): void;
   onHello(payload: unknown): void;
   onPresence(entries: PresenceEntry[]): void;
+  /** ?debug=1 measurement traffic ("dbg" broadcasts); ignored unless the panel is open */
+  onDebug(payload: unknown): void;
 }
 
 export interface RoomTransport {
@@ -56,6 +59,7 @@ export interface RoomTransport {
   sendChat(m: ChatMessage): void;
   sendReaction(r: Reaction): void;
   sendHello(): void;
+  sendDebug(m: DebugMessage): void;
 
   loadState(): Promise<PlaybackState | null>;
   saveState(s: PlaybackState): Promise<void>;

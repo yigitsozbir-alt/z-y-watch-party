@@ -8,6 +8,7 @@ import { formatTime } from "@/lib/youtube-url";
 import { Wordmark } from "./Brand";
 import Chat from "./Chat";
 import Controls from "./Controls";
+import { DebugChatSwitch } from "./DebugPanel";
 import { CloseIcon, HeartIcon, LinkIcon, LogoutIcon, PlayIcon } from "./icons";
 import Stage from "./Stage";
 import { REACTIONS, useRoom } from "./useRoom";
@@ -260,7 +261,13 @@ export default function Room({
 
       {/* Chat column */}
       <aside className="flex min-h-0 flex-1 flex-col border-t border-white/[0.06] lg:col-start-2 lg:row-start-2 lg:border-l lg:border-t-0 lg:bg-night-950/40">
-        <Chat messages={room.messages} me={member.slot} partner={room.partner} onSend={room.sendMessage} />
+        {room.debug ? (
+          <DebugChatSwitch debug={room.debug} keyboard={keyboard}>
+            <Chat messages={room.messages} me={member.slot} partner={room.partner} onSend={room.sendMessage} />
+          </DebugChatSwitch>
+        ) : (
+          <Chat messages={room.messages} me={member.slot} partner={room.partner} onSend={room.sendMessage} />
+        )}
       </aside>
     </div>
   );

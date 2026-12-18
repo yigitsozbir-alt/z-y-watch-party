@@ -110,6 +110,9 @@ function createTransport(member: Member, device: string): RoomTransport {
         case "hello":
           h.onHello(msg.payload);
           break;
+        case "dbg":
+          h.onDebug(msg.payload);
+          break;
         case "presence": {
           const slot = (msg.payload as { slot?: unknown })?.slot;
           if (isSlot(slot) && msg.from) {
@@ -176,6 +179,7 @@ function createTransport(member: Member, device: string): RoomTransport {
     sendChat: (m) => post("chat", m),
     sendReaction: (r) => post("reaction", r),
     sendHello: () => post("hello", { slot: member.slot, device }),
+    sendDebug: (m) => post("dbg", m),
 
     async loadState() {
       assertOnline();

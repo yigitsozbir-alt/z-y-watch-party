@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ServerClock } from "@/lib/clock";
 import { isSlot, partnerOf } from "@/lib/config";
+import { DebugLog, debugRequested } from "@/lib/debug/measure";
 import { deviceId, newId } from "@/lib/ids";
 import type {
   Backend,
@@ -57,6 +58,8 @@ interface Core {
   transport: RoomTransport;
   clock: ServerClock;
   engine: SyncEngine;
+  /** ?debug=1 measurements, null otherwise */
+  debug: DebugLog | null;
 }
 
 /** Plain objects only — nothing connects until the effect below runs. */
@@ -64,6 +67,10 @@ function createCore(backend: Backend, member: Member, onSnapshot: (s: EngineSnap
   const device = deviceId();
   const transport = backend.createTransport(member, device);
   const clock = new ServerClock(() => transport.serverNow());
+  // The room renders only in the browser (after sign-in), so the URL can be read here.
+  const debug = debugRequested()
+    ? new DebugLog({ device, slot: member.slot, newId, send: (m) => transport.sendDebug(m) })
+    : null;
   const engine = new SyncEngine({
     device,
     slot: member.slot,
@@ -77,10 +84,11 @@ function createCore(backend: Backend, member: Member, onSnapshot: (s: EngineSnap
     },
     onChange: onSnapshot,
     hidden: () => typeof document !== "undefined" && document.visibilityState === "hidden",
+    trace: debug ? debug.onTrace : undefined,
   });
   // Test builds only (compiled out otherwise): lets the e2e suite read the engine.
   if (process.env.NEXT_PUBLIC_ZY_TEST_MODE === "1" && typeof window !== "undefined") (window as unknown as { __zyEngine?: SyncEngine }).__zyEngine = engine;
-  return { device, transport, clock, engine };
+  return { device, transport, clock, engine, debug };
 }
 
 export function useRoom(backend: Backend, member: Member) {
@@ -120,8 +128,9 @@ export function useRoom(backend: Backend, member: Member) {
   }, []);
 
   useEffect(() => {
-    const { device, transport, clock, engine: eng } = core;
+    const { device, transport, clock, engine: eng, debug } = core;
     let disposed = false;
+    let online = false;
 
     // A state timed with an unsynced clock would put this phone seconds off, so
     // the clock is synced first and earlier broadcasts wait for it.
@@ -159,6 +168,7 @@ export function useRoom(backend: Backend, member: Member) {
 
     transport.connect({
       onStatus: (s) => {
+        online = s === "online";
         if (!disposed) setStatus(s);
       },
       onJoined: () => {
@@ -203,6 +213,7 @@ export function useRoom(backend: Backend, member: Member) {
       onPresence: (entries) => {
         if (!disposed) setPresence(entries);
       },
+      onDebug: (p) => debug?.onMessage(p),
     });
 
     const tick = setInterval(() => eng.tick(), 250);
@@ -211,6 +222,12 @@ export function useRoom(backend: Backend, member: Member) {
     }, 15000);
     const touch = setInterval(() => transport.touch().catch(() => undefined), 60000);
     const resyncClock = setInterval(() => void clock.sync(2), 5 * 60000);
+    // ?debug=1: round trip to the other phone (it answers only with the panel open too)
+    const pinger = debug
+      ? setInterval(() => {
+          if (online && document.visibilityState === "visible") debug.ping();
+        }, 2000)
+      : undefined;
 
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
@@ -241,6 +258,7 @@ export function useRoom(backend: Backend, member: Member) {
       clearInterval(poll);
       clearInterval(touch);
       clearInterval(resyncClock);
+      clearInterval(pinger);
       pending.forEach(clearTimeout);
       pending.clear();
       document.removeEventListener("visibilitychange", onVisibility);
@@ -296,6 +314,7 @@ export function useRoom(backend: Backend, member: Member) {
 
   return {
     engine,
+    debug: core.debug,
     status,
     snapshot,
     clockReady,

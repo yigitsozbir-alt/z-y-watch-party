@@ -21,6 +21,7 @@ oynatma olaylarını, sohbeti ve tepkileri taşır.
 | Supabase bağlantısı (Auth, özel Realtime kanalı, kalıcı durum) | `src/lib/supabase-backend.ts` |
 | Veritabanı, RLS, Realtime yetkileri | `supabase/migrations/20261217150000_zy_init.sql` |
 | Ekranlar | `src/components/*` |
+| Gecikme ölçümü (`?debug=1`) | `src/lib/debug/measure.ts`, `src/components/DebugPanel.tsx` |
 
 - Odanın tek bir ortak durumu var: `{video, oynuyor mu, konum, sunucu-saatine göre zaman, olay kimliği}`.
   Her işlem yeni bir olay kimliğiyle yeni bir durum üretir; en yeni durum kazanır
@@ -142,6 +143,27 @@ npm run test:db          # RLS / yetki testleri — yalnızca BOŞ, yerel bir Po
 - `test:db`, `zy_rls_test` adlı bir veritabanını silip yeniden kurar; Supabase projenize
   **bağlamayın**. Örnek: `PGHOST=/var/run/postgresql PGUSER=postgres npm run test:db`.
 
+## Gecikme ölçümü (`?debug=1`)
+
+İki telefonda da adresin sonuna `?debug=1` ekleyip (ör. `https://<site>/?debug=1`) giriş yapın.
+Sohbet sütununda **Ölçüm** görünümü açılır (**Sohbet** düğmesiyle geri dönülür). Her oynat /
+durdur / konum değişikliği bir satırdır:
+
+| Alan | Anlamı |
+|---|---|
+| giriş→gönderim | dokunuştan yayına. YouTube'un kendi düğmesiyle duraklatmada ~400 ms bekleme bilerek var: sarma sırasındaki kısa duraklamaları gerçek duraklatmadan ayırır |
+| ağ | yayından karşı telefona. Sunucu saatiyle ölçülür, saat eşitleme hatasını içerir; "tek yön ≈" değeriyle karşılaştırın |
+| motor | karşı telefonda alındıktan oynatıcıya giden ilk komuta |
+| oynatıcı | komuttan oynatıcının yeni durumu göstermesine (YouTube'un kendi payı) |
+| toplam | dokunuştan karşı telefonun görüntüsüne |
+
+- Gidiş-dönüş süresi 2 sn'de bir ölçülür; karşı telefon yalnızca onda da `?debug=1` açıksa cevap
+  verir. Açık değilse yalnızca bu telefonun payı görünür.
+- **Kopyala (JSON)** tüm kayıtları panoya alır (cihaz kimliği ve saat okumaları olmadan); pano
+  izni yoksa metin seçilebilir bir kutuda gösterilir.
+- Hiçbir şey sunucuya kaydedilmez: ölçüm mesajları yalnızca odanın kanalından (`dbg` yayını)
+  gider. `?debug=1` olmadan ölçüm kodu hiç çalışmaz.
+
 ## Bilinen sınırlar
 
 - Gerçek iPhone / Safari, gerçek YouTube oynatımı ve supabase.com'daki bir projeyle henüz
@@ -153,6 +175,9 @@ npm run test:db          # RLS / yetki testleri — yalnızca BOŞ, yerel bir Po
 - Bağlantı aniden koparsa (uçak modu, tünel) karşı taraf yaklaşık 1 dakika daha "çevrimiçi"
   görünebilir: Realtime sunucusu kopan bağlantıyı bu sürede fark eder. Sekme kapatılınca durum
   hemen değişir (yerel yığında ölçüldü: ~60 sn ve ~0,1 sn).
+- Gecikme düzeltmeleri (`LATENCY` anahtarları, `src/lib/sync/engine.ts`) sahte oynatıcıyla
+  ölçüldü; gerçek iPhone ve YouTube'da `?debug=1` ile ölçülmeli. Daha sıkı sapma düzeltmesi (P3b)
+  her düzeltme kısa bir yeniden arabelleğe alma demek olduğu için ölçülene kadar kapalı.
 - Bazı videoların sahibi gömülü oynatmayı kapatır (YouTube hata 101/150); uygulama bunu söyler.
 - Ücretsiz Supabase projesi 7 gün az kullanılırsa duraklatılır; o zaman giriş yapılamaz, panelden
   yeniden açmak gerekir.
