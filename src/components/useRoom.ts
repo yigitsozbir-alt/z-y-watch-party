@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ServerClock } from "@/lib/clock";
 import { isSlot, partnerOf } from "@/lib/config";
-import { DebugLog, debugRequested } from "@/lib/debug/measure";
+import { DebugLog, debugSettings } from "@/lib/debug/measure";
 import { deviceId, newId } from "@/lib/ids";
 import type {
   Backend,
@@ -15,7 +15,7 @@ import type {
   Reaction,
   RoomTransport,
 } from "@/lib/room/types";
-import { SyncEngine, isNewer, type EngineSnapshot, type PlaybackState } from "@/lib/sync/engine";
+import { SyncEngine, isNewer, type EngineDebugInfo, type EngineSnapshot, type PlaybackState } from "@/lib/sync/engine";
 
 export const REACTIONS = ["❤️", "😍", "🥰", "😂", "😮", "😢", "🔥", "👏"] as const;
 const REACTION_SET = new Set<string>(REACTIONS);
@@ -68,8 +68,18 @@ function createCore(backend: Backend, member: Member, onSnapshot: (s: EngineSnap
   const transport = backend.createTransport(member, device);
   const clock = new ServerClock(() => transport.serverNow());
   // The room renders only in the browser (after sign-in), so the URL can be read here.
-  const debug = debugRequested()
-    ? new DebugLog({ device, slot: member.slot, newId, send: (m) => transport.sendDebug(m) })
+  // ?p4=0 counts only together with ?debug=1: without it P4 always stays on.
+  const settings = debugSettings();
+  let probe: () => EngineDebugInfo | null = () => null;
+  const debug = settings.debug
+    ? new DebugLog({
+        device,
+        slot: member.slot,
+        newId,
+        send: (m) => transport.sendDebug(m),
+        srv: () => clock.now(),
+        probe: () => probe(),
+      })
     : null;
   const engine = new SyncEngine({
     device,
@@ -85,7 +95,9 @@ function createCore(backend: Backend, member: Member, onSnapshot: (s: EngineSnap
     onChange: onSnapshot,
     hidden: () => typeof document !== "undefined" && document.visibilityState === "hidden",
     trace: debug ? debug.onTrace : undefined,
+    ...(settings.p4 ? {} : { startComp: false }),
   });
+  if (debug) probe = () => engine.debugInfo();
   // Test builds only (compiled out otherwise): lets the e2e suite read the engine.
   if (process.env.NEXT_PUBLIC_ZY_TEST_MODE === "1" && typeof window !== "undefined") (window as unknown as { __zyEngine?: SyncEngine }).__zyEngine = engine;
   return { device, transport, clock, engine, debug };

@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { LATENCY, PS, SyncEngine, TUNING, type PlaybackState, type PlayerAdapter } from "../../src/lib/sync/engine";
+import {
+  LATENCY,
+  PS,
+  SyncEngine,
+  TUNING,
+  type EngineOptions,
+  type PlaybackState,
+  type PlayerAdapter,
+} from "../../src/lib/sync/engine";
 
 /** Minimal player: state is set by the test, commands are logged. */
 class P implements PlayerAdapter {
@@ -44,7 +52,7 @@ class P implements PlayerAdapter {
 
 const VID = "dQw4w9WgXcQ";
 
-function rig() {
+function rig(extra: Partial<EngineOptions> = {}) {
   const clock = { wall: 1_700_000_000_000, mono: 10_000 };
   const timers: { at: number; fn: () => void }[] = [];
   const published: PlaybackState[] = [];
@@ -58,6 +66,7 @@ function rig() {
     newId: () => `a-${++n}`,
     publish: (s) => published.push(s),
     schedule: (fn: () => void, ms: number) => timers.push({ at: clock.mono + ms, fn }),
+    ...extra,
   } as ConstructorParameters<typeof SyncEngine>[0]);
   const step = (ms: number) => {
     clock.mono += ms;
@@ -99,8 +108,8 @@ function rig() {
 }
 
 /** a room that was paused at 7 s on a video both have played before */
-function pausedRoom() {
-  const r = rig();
+function pausedRoom(extra: Partial<EngineOptions> = {}) {
+  const r = rig(extra);
   r.engine.applyRemote(r.remote({ pos: 7, playing: false }));
   r.player.st = PS.PAUSED;
   r.run(3000);
@@ -219,5 +228,65 @@ describe("latency fixes", () => {
     const r = playingRoom();
     r.engine.applyRemote(r.remote({ pos: r.player.t - 0.05, playing: false }));
     expect(r.player.log).toEqual(["pause"]);
+  });
+});
+
+describe("P4 switch and engine reading (?debug=1)", () => {
+  it("?debug=1&p4=0: a paused player is just started, by the other phone's play and by ours", () => {
+    const remote = pausedRoom({ startComp: false });
+    remote.engine.applyRemote(remote.remote({ pos: 7, playing: true }));
+    expect(remote.player.log).toEqual(["play"]);
+
+    const own = pausedRoom({ startComp: false });
+    own.engine.play();
+    expect(own.player.log).toEqual(["play"]);
+    own.engine.onPlayerState(PS.PLAYING);
+    // nothing to compensate with: the start latency is not learned either
+    expect(own.engine.debugInfo()).toMatchObject({ startComp: false, startLead: 0.15 });
+  });
+
+  it("P4 stays on by default, and the engine's own setting wins over the module switch", () => {
+    const def = pausedRoom();
+    def.engine.play();
+    expect(def.player.log).toEqual(["seek:7.15", "play"]);
+    expect(def.engine.debugInfo().startComp).toBe(true);
+
+    const saved = LATENCY.startComp;
+    LATENCY.startComp = false;
+    try {
+      const forced = pausedRoom({ startComp: true });
+      forced.engine.applyRemote(forced.remote({ pos: 7, playing: true }));
+      expect(forced.player.log).toEqual(["seek:7.15", "play"]);
+      const byModule = pausedRoom();
+      byModule.engine.applyRemote(byModule.remote({ pos: 7, playing: true }));
+      expect(byModule.player.log).toEqual(["play"]);
+    } finally {
+      LATENCY.startComp = saved;
+    }
+  });
+
+  it("debugInfo reads the player and what the engine learned, and changes nothing", () => {
+    const { engine, player, published, run } = playingRoom();
+    const before = [...player.log];
+    const info = engine.debugInfo();
+    expect(info).toEqual({
+      vt: player.t,
+      st: PS.PLAYING,
+      vid: VID,
+      ev: engine.shared!.eventId,
+      room: 3,
+      startComp: true,
+      startLead: 0.15,
+      seekLead: 0.25,
+      lastDrift: 0,
+      corrections: 0,
+    });
+    expect(player.log).toEqual(before);
+    expect(published).toEqual([]);
+
+    // a stall leaves this phone 1.2 s behind: corrected once (TUNING.driftMax 1 s, 2 strikes)
+    player.t -= 1.2;
+    run(500);
+    expect(engine.debugInfo()).toMatchObject({ corrections: 1, lastDrift: expect.closeTo(-1.2, 6) });
   });
 });

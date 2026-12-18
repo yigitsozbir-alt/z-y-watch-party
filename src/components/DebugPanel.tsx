@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
-import type { DebugLog, DebugRow } from "@/lib/debug/measure";
+import { isCallStep, stateName, type DebugLog, type DebugRow, type DebugSnapshot, type DebugStep } from "@/lib/debug/measure";
 
 const KIND: Record<DebugRow["kind"], string> = { play: "Oynat", pause: "Durdur", seek: "Konum", video: "Video" };
 
@@ -14,7 +14,135 @@ const ORIGIN: Record<DebugRow["origin"], string> = {
 };
 
 function ms(v: number | null): string {
-  return v === null ? "—" : `${Math.round(v)} ms`;
+  return v === null || !Number.isFinite(v) ? "—" : `${Math.round(v)} ms`;
+}
+
+/** +12 ms / −30 ms: for differences, where the sign matters */
+function signedMs(v: number | null): string {
+  if (v === null || !Number.isFinite(v)) return "—";
+  const r = Math.round(v);
+  return r > 0 ? `+${r} ms` : r < 0 ? `−${-r} ms` : "0 ms";
+}
+
+function sec(v: number | null): string {
+  return v === null || !Number.isFinite(v) ? "—" : v.toFixed(3);
+}
+
+const MODE: Record<"playing" | "paused", string> = { playing: "oynarken", paused: "duraklatılmışken" };
+
+const WHY: Record<"states" | "video" | "event" | "jump", string> = {
+  states: "iki oynatıcının durumu farklı",
+  video: "farklı video",
+  event: "oda durumu henüz iki telefonda aynı değil",
+  jump: "bu oynatıcı ölçüm sırasında atladı veya takıldı",
+};
+
+/** One player command or state, with where the player and the room's timeline were. */
+function Step({ s }: { s: DebugStep }) {
+  const call = isCallStep(s.what);
+  // seekTo / load: where the player is sent; otherwise where it is
+  const at = s.t ?? s.cur;
+  const delta = at !== null && s.room !== null ? (at - s.room) * 1000 : null;
+  return (
+    <li data-step={s.what} data-dt={s.dt} data-t={s.t ?? ""} data-cur={s.cur ?? ""} data-room={s.room ?? ""}>
+      <span className="text-dusk">+{Math.round(s.dt)} ms</span>{" "}
+      <span className={call ? "text-wine-200" : "font-semibold text-ivory"}>
+        {s.what}
+        {call ? `(${s.t === null ? "" : sec(s.t)})` : ""}
+      </span>
+      {s.cur !== null && <> · {call && s.t !== null ? "önce" : "konum"} {sec(s.cur)}</>}
+      {s.room !== null && <> · oda {sec(s.room)}</>}
+      {delta !== null && <> · Δ {signedMs(delta)}</>}
+    </li>
+  );
+}
+
+function Steps({ steps }: { steps: DebugStep[] }) {
+  if (steps.length === 0) return null;
+  const names = steps.slice(0, 6).map((s) => s.what);
+  return (
+    <details className="mt-1.5" data-testid="debug-steps">
+      <summary className="cursor-pointer text-[0.65rem] text-dusk">
+        Adımlar ({steps.length}): {names.join(" → ")}
+        {steps.length > names.length ? " → …" : ""}
+      </summary>
+      <ol className="mt-1 space-y-0.5 font-mono text-[0.62rem] leading-snug text-mist">
+        {steps.map((s, i) => (
+          <Step key={i} s={s} />
+        ))}
+      </ol>
+    </details>
+  );
+}
+
+/** P4, the learned latencies, the last drift and the corrections of this phone's engine. */
+function EngineInfo({ snap }: { snap: DebugSnapshot }) {
+  const e = snap.engine;
+  if (!e) return <p className="text-dusk" data-testid="debug-engine">Oynatıcı hazır değil.</p>;
+  const partner = snap.offset.partnerP4;
+  const mismatch = partner !== null && partner !== e.startComp;
+  return (
+    <div className="space-y-0.5 tabular-nums" data-testid="debug-engine">
+      <p>
+        P4 (başlangıç telafisi):{" "}
+        <span className="font-semibold text-ivory" data-testid="debug-p4" data-on={e.startComp ? "1" : "0"}>
+          {e.startComp ? "açık" : "kapalı (?p4=0)"}
+        </span>
+        {" · karşı: "}
+        <span data-testid="debug-partner-p4">{partner === null ? "—" : partner ? "açık" : "kapalı"}</span>
+      </p>
+      {mismatch && (
+        <p className="text-wine-200" data-testid="debug-p4-mismatch">
+          P4 iki telefonda farklı: karşılaştırma için ikisinde de aynı olmalı.
+        </p>
+      )}
+      <p>
+        startLead <span data-testid="debug-start-lead">{ms(e.startLead * 1000)}</span> · seekLead {ms(e.seekLead * 1000)}
+        {!e.startComp && <span className="text-dusk"> (P4 kapalı: startLead kullanılmıyor)</span>}
+      </p>
+      <p>
+        Sapma (lastDrift):{" "}
+        <span data-testid="debug-drift">{signedMs(e.lastDrift === null ? null : e.lastDrift * 1000)}</span> · Düzeltme:{" "}
+        <span data-testid="debug-corrections">{e.corrections}</span>
+        <span className="text-dusk"> · {stateName(e.st)}</span>
+      </p>
+    </div>
+  );
+}
+
+/** The real distance between the two videos, measured with the pings. */
+function OffsetInfo({ snap }: { snap: DebugSnapshot }) {
+  const o = snap.offset;
+  const s = o.lastSteady;
+  return (
+    <div className="space-y-0.5 tabular-nums" data-testid="debug-offset">
+      {s ? (
+        <p
+          data-median={o.median ?? ""}
+          data-last={s.offset}
+          data-samples={o.samples}
+          data-mode={s.mode ?? ""}
+          data-bound={o.bound ?? ""}
+          data-testid="debug-offset-value"
+        >
+          Konum farkı (karşı − bu): son <span className="font-semibold text-ivory">{signedMs(s.offset)}</span> · ortanca{" "}
+          {signedMs(o.median)} <span className="text-dusk">({o.samples} örnek, {s.mode ? MODE[s.mode] : "—"}, hata ≤ ±{ms(o.bound)})</span>
+        </p>
+      ) : (
+        <p className="text-dusk">
+          Konum farkı: {o.last ? "ölçülüyor…" : "karşı telefondan konum gelmedi (iki telefonda da ?debug=1 açık olmalı)."}
+        </p>
+      )}
+      {o.last && !o.last.steady && o.last.why && (
+        <p className="text-[0.65rem] text-dusk">Son ölçüm sayılmadı: {WHY[o.last.why]}.</p>
+      )}
+      {o.partnerTabs > 1 && (
+        <p className="text-wine-200" data-testid="debug-tabs-warning">
+          Karşı tarafta birden fazla sekme cevap veriyor; ölçümler karışabilir. Fazla sekmeleri kapat.
+        </p>
+      )}
+    </div>
+  );
 }
 
 function clockText(wall: number): string {
@@ -41,6 +169,7 @@ function Row({ r }: { r: DebugRow }) {
       data-kind={r.kind}
       data-dir={r.dir}
       data-origin={r.origin}
+      data-event={r.eventId}
     >
       <p className="mb-1 flex items-baseline justify-between gap-2">
         <span className="font-semibold text-ivory">
@@ -59,6 +188,7 @@ function Row({ r }: { r: DebugRow }) {
         {out && <Segment name="total" label="toplam" value={r.total} strong />}
       </dl>
       {r.origin === "db" && <p className="mt-1 text-[0.65rem] text-dusk">Veritabanı kopyası: ağ süresi ölçülmez.</p>}
+      <Steps steps={r.steps} />
     </li>
   );
 }
@@ -134,6 +264,8 @@ export default function DebugPanel({ debug }: { debug: DebugLog }) {
           ? "Karşı telefon ölçüme katılıyor."
           : "Karşı telefonda da ?debug=1 açık olmalı; açık değilse yalnızca bu telefonun payı görünür."}
       </p>
+      <EngineInfo snap={snap} />
+      <OffsetInfo snap={snap} />
 
       {snap.rows.length === 0 ? (
         <p className="py-2 text-dusk">Henüz kayıt yok. Oynat, durdur veya konum değiştir.</p>
@@ -149,6 +281,13 @@ export default function DebugPanel({ debug }: { debug: DebugLog }) {
         giriş→gönderim: dokunuştan yayına · ağ: yayından karşı telefona (sunucu saatiyle; saat hatasını içerir, tek yönle
         karşılaştır) · motor: alındıktan oynatıcı komutuna · oynatıcı: komuttan görüntüye · toplam: dokunuştan karşı
         telefonun görüntüsüne
+      </p>
+      <p className="text-[0.65rem] leading-snug text-dusk">
+        Adımlar: oynatıcıya verilen komutlar (seekTo, playVideo, pauseVideo) ve oynatıcının bildirdiği durumlar
+        (BUFFERING, PLAYING, PAUSED); süre satırın başından (gönderilen: dokunuş, gelen: alındığı an) · Δ: oynatıcının
+        konumu (seekTo&apos;da hedefi) eksi odanın zaman çizgisi · Konum farkı: ping cevabında karşı telefonun okuduğu
+        video konumu eksi bu telefonun aynı andaki konumu; saatlere dayanmaz, oynarken hata en çok gidiş-dönüşün yarısı ·
+        Sapma: bu oynatıcı eksi odanın zaman çizgisi (sunucu saatiyle)
       </p>
     </section>
   );

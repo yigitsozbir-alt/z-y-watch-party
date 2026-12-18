@@ -83,10 +83,34 @@ export interface EngineOptions {
   schedule?: (fn: () => void, ms: number) => void;
   /** ?debug=1 only: measurement points of each command (left out, nothing is measured) */
   trace?: (e: TraceEvent) => void;
+  /** P4 for this engine; left out, LATENCY.startComp decides (?debug=1&p4=0 passes false to compare) */
+  startComp?: boolean;
+}
+
+/** ?debug=1: what this phone's player shows and what the engine has learned. */
+export interface EngineDebugInfo {
+  /** the player's time (s), state and video; null until a player is ready */
+  vt: number | null;
+  st: number | null;
+  vid: string | null;
+  /** the room state this phone holds, and where its timeline is now (s) */
+  ev: string | null;
+  room: number | null;
+  /** P4 (start compensation) is on for this engine */
+  startComp: boolean;
+  /** learned latencies (s): play -> PLAYING (P4) and seek while playing -> PLAYING (P3a) */
+  startLead: number;
+  seekLead: number;
+  /** player minus the room's timeline at the last check while playing (s); null when paused */
+  lastDrift: number | null;
+  corrections: number;
 }
 
 /** What a state change did, for the ?debug=1 measurements. */
 export type TraceKind = "play" | "pause" | "seek" | "video";
+
+/** A command given to the player (?debug=1): load starts playback, cue does not. */
+export type PlayerCall = "load" | "cue" | "play" | "pause" | "seek";
 
 /**
  * Measurement points for ?debug=1. `*Mono` values are this device's monotonic ms;
@@ -106,7 +130,14 @@ export type TraceEvent =
       recvMono: number;
     }
   | { type: "command"; eventId: string; cmd: "load" | "play" | "pause" | "seek"; mono: number }
-  | { type: "effect"; eventId: string; state: number; mono: number };
+  | { type: "effect"; eventId: string; state: number; mono: number }
+  /**
+   * Every command given to the player. `t`: where a seek or load goes (s); `cur`: the
+   * player's time just before it; `room`: where the room's timeline is at that moment.
+   */
+  | { type: "call"; cmd: PlayerCall; t: number | null; cur: number | null; room: number | null; mono: number }
+  /** Every state the player reports (BUFFERING, PLAYING, PAUSED, ...), with the same positions. */
+  | { type: "state"; state: number; cur: number | null; room: number | null; mono: number };
 
 function traceKind(prev: PlaybackState | null, s: PlaybackState): TraceKind {
   if (!prev || prev.videoId !== s.videoId) return "video";
@@ -240,6 +271,11 @@ export class SyncEngine {
     return TUNING.pauseConfirmMs;
   }
 
+  /** P4: resume a paused player ahead by the learned start latency */
+  private startComp(): boolean {
+    return this.o.startComp ?? LATENCY.startComp;
+  }
+
   private driftLimits(): { max: number; strikes: number } {
     return LATENCY.drift
       ? { max: LATENCY.driftMax, strikes: LATENCY.driftStrikes }
@@ -262,30 +298,42 @@ export class SyncEngine {
     } else p.seek(target);
   }
 
-  /** ?debug=1 only: the same player, reporting the first command issued for a received state. */
+  /** ?debug=1: where the room's timeline is now (s), if there is a room state */
+  private roomPosition(): number | null {
+    return this.shared ? this.target(this.shared) : null;
+  }
+
+  /**
+   * ?debug=1 only: the same player, reporting every command it is given and the
+   * first command issued for a received state.
+   */
   private traced(p: PlayerAdapter): PlayerAdapter {
-    const cmd = (name: "load" | "play" | "pause" | "seek") => {
+    const cmd = (name: "load" | "play" | "pause" | "seek", call: PlayerCall, t: number | null) => {
+      const mono = this.mono();
       const id = this.traceCmdFor;
-      if (!id) return;
-      this.traceCmdFor = null;
-      this.o.trace?.({ type: "command", eventId: id, cmd: name, mono: this.mono() });
+      if (id) {
+        this.traceCmdFor = null;
+        this.o.trace?.({ type: "command", eventId: id, cmd: name, mono });
+      }
+      const cur = p.ready() ? p.currentTime() : null;
+      this.o.trace?.({ type: "call", cmd: call, t, cur, room: this.roomPosition(), mono });
     };
     return {
       ready: () => p.ready(),
       loadVideo: (id, start, autoplay) => {
-        cmd("load");
+        cmd("load", autoplay ? "load" : "cue", start);
         p.loadVideo(id, start, autoplay);
       },
       play: () => {
-        cmd("play");
+        cmd("play", "play", null);
         p.play();
       },
       pause: () => {
-        cmd("pause");
+        cmd("pause", "pause", null);
         p.pause();
       },
       seek: (t) => {
-        cmd("seek");
+        cmd("seek", "seek", t);
         p.seek(t);
       },
       currentTime: () => p.currentTime(),
@@ -327,6 +375,24 @@ export class SyncEngine {
 
   private emit(): void {
     this.o.onChange?.(this.snapshot());
+  }
+
+  /** ?debug=1: a reading for the measurement panel (reads only, changes nothing). */
+  debugInfo(): EngineDebugInfo {
+    const p = this.player;
+    const ok = !!p && p.ready();
+    return {
+      vt: ok ? p.currentTime() : null,
+      st: ok ? p.state() : null,
+      vid: ok ? p.videoId() : null,
+      ev: this.shared?.eventId ?? null,
+      room: this.roomPosition(),
+      startComp: this.startComp(),
+      startLead: this.startLead,
+      seekLead: this.seekLead,
+      lastDrift: this.lastDrift,
+      corrections: this.corrections,
+    };
   }
 
   snapshot(): EngineSnapshot {
@@ -492,8 +558,8 @@ export class SyncEngine {
     this.playAttempts = 0;
     const st = p.state();
     if (st === PS.CUED || st === PS.UNSTARTED || st === PS.ENDED) p.seek(pos);
-    else if (LATENCY.startComp && st === PS.PAUSED) p.seek(pos + this.startLead);
-    if (LATENCY.startComp) this.playIssuedAt = this.mono();
+    else if (this.startComp() && st === PS.PAUSED) p.seek(pos + this.startLead);
+    if (this.startComp()) this.playIssuedAt = this.mono();
     p.play();
     this.suppress();
   }
@@ -566,6 +632,11 @@ export class SyncEngine {
 
   // ------------------------------------------------------ player callbacks
   onPlayerState(st: number): void {
+    if (this.o.trace) {
+      const p0 = this.player;
+      const cur = p0 && p0.ready() ? p0.currentTime() : null;
+      this.o.trace({ type: "state", state: st, cur, room: this.roomPosition(), mono: this.mono() });
+    }
     const prev = this.lastPlayerState;
     this.lastPlayerState = st;
     const w = this.traceWait;
@@ -811,7 +882,7 @@ export class SyncEngine {
     if (s.playing) {
       if (this.needsTap) return; // wait for the user's tap; keep the banner up
       const moving = st === PS.PLAYING || st === PS.BUFFERING;
-      if (LATENCY.startComp && st === PS.PAUSED) {
+      if (this.startComp() && st === PS.PAUSED) {
         const goal = target + this.startLead;
         if (Math.abs(t - goal) > 0.05) p.seek(goal);
         this.playIssuedAt = this.mono();
