@@ -85,6 +85,8 @@ export interface EngineOptions {
   trace?: (e: TraceEvent) => void;
   /** P4 for this engine; left out, LATENCY.startComp decides (?debug=1&p4=0 passes false to compare) */
   startComp?: boolean;
+  /** ?debug=1&sync=v2 only: the v2 start prototype (SYNC_V2) instead of P4; left out, off */
+  syncV2?: boolean;
 }
 
 /** ?debug=1: what this phone's player shows and what the engine has learned. */
@@ -104,6 +106,43 @@ export interface EngineDebugInfo {
   /** player minus the room's timeline at the last check while playing (s); null when paused */
   lastDrift: number | null;
   corrections: number;
+  /** ?debug=1&sync=v2 only (absent otherwise): the v2 start prototype's learned latencies and last decision */
+  v2?: SyncV2Info;
+}
+
+/** ?debug=1&sync=v2: the three kinds of start whose latencies are learned apart (H3). */
+export type StartKind = "cold" | "resume" | "resumeSeek";
+
+/** A start latency per kind (s). */
+export type StartLeads = Record<StartKind, number>;
+
+/** How a player that is not moving is started for a playing room (H2). */
+export interface StartPlan {
+  kind: StartKind;
+  /** where the player is sent before playVideo (s); null: it is just started */
+  seekTo: number | null;
+  /** predicted player minus room at PLAYING without a seek (s); null for a cold start, which is always placed */
+  miss: number | null;
+}
+
+/** A start this phone made (?debug=1&sync=v2), for the panel. */
+export interface StartDecision extends StartPlan {
+  /** own: our Play button; remote: the room's play applied to this player */
+  by: "own" | "remote";
+  /** the start latency it assumed (s): own: how far ahead the room's timeline was started; remote: the prediction's horizon */
+  lead: number;
+}
+
+export interface SyncV2Info {
+  /** prototype revision (SYNC_V2.version): the two phones' panels compare it */
+  version: number;
+  /** predicted misses up to this are left alone (s) */
+  threshold: number;
+  /** learned start latencies (s), the prior until a kind has a sample */
+  leads: StartLeads;
+  /** samples behind each latency (newest SYNC_V2.samples) */
+  samples: Record<StartKind, number>;
+  last: StartDecision | null;
 }
 
 /** What a state change did, for the ?debug=1 measurements. */
@@ -117,7 +156,19 @@ export type PlayerCall = "load" | "cue" | "play" | "pause" | "seek";
  * `at` and `recvNow` are server-synchronised epoch ms, comparable across phones.
  */
 export type TraceEvent =
-  | { type: "sent"; eventId: string; kind: TraceKind; origin: "app" | "youtube"; inputMono: number; sendMono: number }
+  | {
+      type: "sent";
+      eventId: string;
+      kind: TraceKind;
+      origin: "app" | "youtube";
+      inputMono: number;
+      sendMono: number;
+      /**
+       * ?debug=1&sync=v2 only (absent otherwise): the room's timeline was started this many
+       * ms after the send (H1), so the other phone's network time is its `recvNow - at` plus this.
+       */
+      lead?: number;
+    }
   | {
       type: "received";
       eventId: string;
@@ -185,6 +236,92 @@ export const LATENCY = {
   pausedAlign: 0.1,
 };
 
+/**
+ * ?debug=1&sync=v2 only: the start prototype that replaces P4 there (H1 + H2 + H3).
+ * Off everywhere else; the default start (P4) is unchanged.
+ *  - H3: the start latency is learned apart for a cold start (cued or ended player:
+ *    seek + play), a resume without a seek and a resume with one, from the newest samples.
+ *  - H1: our Play starts the room's timeline that far ahead (w = 0: nobody waits), so a
+ *    plain resume needs no seek on this phone.
+ *  - H2: the other phone seeks only when its player would start more than
+ *    `startThreshold` away from the room's timeline.
+ */
+export const SYNC_V2 = {
+  /** prototype revision: the two phones' panels compare it */
+  version: 1,
+  /** H2: a predicted start error up to this is left alone (s) */
+  startThreshold: 0.3,
+  /** H3: start latencies (s) until a kind has its own samples (from the iPhone measurements) */
+  prior: { cold: 0.8, resume: 0.25, resumeSeek: 0.75 },
+  /** H3: the median of the newest this many samples of a kind (one outlier cannot move it far) */
+  samples: 5,
+  /** H1: the room's timeline is started at most this far ahead of our Play (s) */
+  maxLead: 2.5,
+} as const;
+
+export function median(xs: readonly number[]): number | null {
+  if (xs.length === 0) return null;
+  const s = [...xs].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+/** H3 (?debug=1&sync=v2): one kind of start's latency, the median of its newest samples. */
+export class StartEstimate {
+  private xs: number[] = [];
+
+  constructor(private readonly prior: number) {}
+
+  /** one measured start (ms); implausible samples are ignored, as in P3/P4 */
+  add(ms: number): void {
+    if (!(ms > 20 && ms < 2500)) return;
+    this.xs.push(ms / 1000);
+    if (this.xs.length > SYNC_V2.samples) this.xs.shift();
+  }
+
+  get count(): number {
+    return this.xs.length;
+  }
+
+  /** seconds: the prior until there is a sample */
+  value(): number {
+    return median(this.xs) ?? this.prior;
+  }
+}
+
+/**
+ * H2 (?debug=1&sync=v2): how to start a player that is not moving for a playing room.
+ * A paused player is expected to show PLAYING `lead.resume` s after playVideo, at the time
+ * it shows now. It is just started when that lands within `threshold` of the room's
+ * timeline; otherwise it is first sent to where the room will be after a resume with a
+ * seek (`lead.resumeSeek`). Any other player (cued, ended, unstarted) is always placed,
+ * `lead.cold` ahead. Positions are clamped like the engine's target (0.25 s before the end).
+ */
+export function planStart(a: {
+  st: number;
+  /** the player's time (s) */
+  t: number;
+  s: PlaybackState;
+  /** server-synchronised epoch ms */
+  now: number;
+  /** the video's duration (s); 0: not known */
+  duration: number;
+  lead: StartLeads;
+  threshold: number;
+}): StartPlan {
+  const room = (leadS: number) => {
+    const x = expectedPosition(a.s, a.now + leadS * 1000);
+    return a.duration > 0 ? Math.min(x, Math.max(0, a.duration - 0.25)) : x;
+  };
+  if (a.st === PS.PAUSED) {
+    const miss = a.t - room(a.lead.resume);
+    // 1e-9: a miss of exactly the threshold, computed in floating point, is still within it
+    if (Math.abs(miss) <= a.threshold + 1e-9) return { kind: "resume", seekTo: null, miss };
+    return { kind: "resumeSeek", seekTo: room(a.lead.resumeSeek), miss };
+  }
+  return { kind: "cold", seekTo: room(a.lead.cold), miss: null };
+}
+
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
 export function isPlaybackState(v: unknown): v is PlaybackState {
@@ -249,8 +386,22 @@ export class SyncEngine {
   private traceCmdFor: string | null = null;
   /** ?debug=1: the state the player should show next, and since when */
   private traceWait: { eventId: string; want: number; since: number } | null = null;
+  /** ?debug=1&sync=v2: the start prototype (SYNC_V2) is on; P4 is then not used */
+  private readonly v2: boolean;
+  /** H3: start latencies learned apart, per kind of start */
+  private readonly est: Record<StartKind, StartEstimate> = {
+    cold: new StartEstimate(SYNC_V2.prior.cold),
+    resume: new StartEstimate(SYNC_V2.prior.resume),
+    resumeSeek: new StartEstimate(SYNC_V2.prior.resumeSeek),
+  };
+  /** H3: the start being timed until the player shows PLAYING (mono ms); always null outside v2 */
+  private startIssued: { kind: StartKind; mono: number } | null = null;
+  /** the last start this phone made in v2, for the panel */
+  private lastStart: StartDecision | null = null;
 
-  constructor(private readonly o: EngineOptions) {}
+  constructor(private readonly o: EngineOptions) {
+    this.v2 = o.syncV2 === true;
+  }
 
   // ------------------------------------------------------------------ utils
   private mono(): number {
@@ -271,9 +422,14 @@ export class SyncEngine {
     return TUNING.pauseConfirmMs;
   }
 
-  /** P4: resume a paused player ahead by the learned start latency */
+  /** P4: resume a paused player ahead by the learned start latency (never in v2, which replaces it) */
   private startComp(): boolean {
-    return this.o.startComp ?? LATENCY.startComp;
+    return !this.v2 && (this.o.startComp ?? LATENCY.startComp);
+  }
+
+  /** H3 (v2): the start latencies to plan with (s) */
+  private leads(): StartLeads {
+    return { cold: this.est.cold.value(), resume: this.est.resume.value(), resumeSeek: this.est.resumeSeek.value() };
   }
 
   private driftLimits(): { max: number; strikes: number } {
@@ -292,6 +448,7 @@ export class SyncEngine {
 
   /** seek a PLAYING player so that it resumes on the timeline after its rebuffer */
   private seekPlaying(p: PlayerAdapter, target: number): void {
+    this.startIssued = null; // v2: a start that needs this rebuffer too is not timed
     if (LATENCY.seekLead) {
       p.seek(target + this.seekLead);
       this.seekIssuedAt = this.mono();
@@ -392,6 +549,17 @@ export class SyncEngine {
       seekLead: this.seekLead,
       lastDrift: this.lastDrift,
       corrections: this.corrections,
+      ...(this.v2 ? { v2: this.v2Info() } : {}),
+    };
+  }
+
+  private v2Info(): SyncV2Info {
+    return {
+      version: SYNC_V2.version,
+      threshold: SYNC_V2.startThreshold,
+      leads: this.leads(),
+      samples: { cold: this.est.cold.count, resume: this.est.resume.count, resumeSeek: this.est.resumeSeek.count },
+      last: this.lastStart ? { ...this.lastStart } : null,
     };
   }
 
@@ -460,6 +628,7 @@ export class SyncEngine {
   detach(): void {
     this.player = null;
     this.last = null;
+    this.startIssued = null;
     this.traceCmdFor = null;
     this.traceWait = null;
     this.emit();
@@ -513,10 +682,14 @@ export class SyncEngine {
     return true;
   }
 
-  /** `input`: where the action came from and when (?debug=1); our own buttons by default. */
+  /**
+   * `input`: where the action came from and when (?debug=1); our own buttons by default.
+   * `startIn` (v2 only, H1): the room's timeline starts this many seconds from now.
+   */
   private commit(
     patch: Partial<Pick<PlaybackState, "videoId" | "playing" | "pos">>,
     input?: { origin: "youtube"; mono: number },
+    startIn = 0,
   ): PlaybackState {
     const prev = this.shared;
     const s: PlaybackState = {
@@ -524,7 +697,7 @@ export class SyncEngine {
       playing: patch.playing ?? prev?.playing ?? false,
       pos: Math.max(0, patch.pos ?? (prev ? this.target(prev) : 0)),
       // strictly newer than whatever we currently hold, so our action wins locally and remotely
-      at: Math.max(this.o.now(), (prev?.at ?? 0) + 1),
+      at: Math.max(this.o.now() + startIn * 1000, (prev?.at ?? 0) + 1),
       eventId: this.o.newId(),
       by: this.o.slot,
       device: this.o.device,
@@ -533,11 +706,21 @@ export class SyncEngine {
     this.shared = s;
     this.pauseCandidateAt = 0;
     this.playCandidateAt = 0;
+    this.startIssued = null; // v2: a new room state ends the start being timed (a v2 play times its own after this)
     this.o.publish(s);
     if (this.o.trace) {
       const m = this.mono();
       const kind = traceKind(prev, s);
-      this.o.trace({ type: "sent", eventId: s.eventId, kind, origin: input?.origin ?? "app", inputMono: input?.mono ?? m, sendMono: m });
+      const sent: Extract<TraceEvent, { type: "sent" }> = {
+        type: "sent",
+        eventId: s.eventId,
+        kind,
+        origin: input?.origin ?? "app",
+        inputMono: input?.mono ?? m,
+        sendMono: m,
+      };
+      if (startIn > 0) sent.lead = Math.max(0, Math.round((s.at - this.o.now()) * 10) / 10);
+      this.o.trace(sent);
       // our own button: time how long this phone's player takes to show it
       if (!input) this.expectEffect(s.eventId, s, kind);
     }
@@ -554,12 +737,38 @@ export class SyncEngine {
     const d = p.duration();
     if (d > 0 && pos >= d - 0.5) pos = 0; // finished: play again from the start
     this.hardUntil = 0; // the user acts on a player they can see: the load is over
+    if (this.v2) {
+      this.playV2(p, pos);
+      return;
+    }
     this.commit({ playing: true, pos });
     this.playAttempts = 0;
     const st = p.state();
     if (st === PS.CUED || st === PS.UNSTARTED || st === PS.ENDED) p.seek(pos);
     else if (this.startComp() && st === PS.PAUSED) p.seek(pos + this.startLead);
     if (this.startComp()) this.playIssuedAt = this.mono();
+    p.play();
+    this.suppress();
+  }
+
+  /**
+   * H1 (v2, w = 0): our Play starts the room's timeline when this player is expected to
+   * show PLAYING (the learned latency of this kind of start), so a plain resume needs no
+   * seek here. A cold player (cued, ended) and a replay from the start are still placed.
+   */
+  private playV2(p: PlayerAdapter, pos: number): void {
+    const st = p.state();
+    const cold = st === PS.CUED || st === PS.UNSTARTED || st === PS.ENDED;
+    const moved = st === PS.PAUSED && Math.abs(p.currentTime() - pos) > 0.05;
+    const kind: StartKind | null = cold ? "cold" : st === PS.PAUSED ? (moved ? "resumeSeek" : "resume") : null;
+    const lead = kind ? Math.min(this.est[kind].value(), SYNC_V2.maxLead) : 0;
+    this.commit({ playing: true, pos }, undefined, lead);
+    this.playAttempts = 0;
+    if (cold || moved) p.seek(pos);
+    if (kind) {
+      this.startIssued = { kind, mono: this.mono() };
+      this.lastStart = { by: "own", kind, seekTo: cold || moved ? pos : null, miss: null, lead };
+    }
     p.play();
     this.suppress();
   }
@@ -623,6 +832,7 @@ export class SyncEngine {
       p.seek(t);
       if (s.playing) p.play();
     }
+    this.startIssued = null; // v2: a start after the user's tap is not timed
     this.playAttempts = 0;
     this.unlockTried = true;
     this.suppress(1500, reload);
@@ -663,6 +873,11 @@ export class SyncEngine {
       if (this.playIssuedAt) this.learn("start", m0 - this.playIssuedAt);
       this.seekIssuedAt = 0;
       this.playIssuedAt = 0;
+      if (this.startIssued) {
+        // H3 (v2): each kind of start learns only from its own starts
+        this.est[this.startIssued.kind].add(m0 - this.startIssued.mono);
+        this.startIssued = null;
+      }
       this.playAttempts = 0;
       if (this.needsTap) {
         // The user tapped the video itself (or our unlock worked): rejoin the room's timeline.
@@ -840,6 +1055,7 @@ export class SyncEngine {
       } else if (!atEnd && !this.needsTap) {
         if (this.playAttempts < TUNING.playAttempts) {
           this.playAttempts++;
+          this.startIssued = null; // v2: a retried start is not timed
           if (Math.abs(t - target) > 0.5) p.seek(target);
           p.play();
           this.suppress(1500);
@@ -872,6 +1088,7 @@ export class SyncEngine {
 
     if (p.videoId() !== s.videoId) {
       p.loadVideo(s.videoId, target, s.playing);
+      this.startIssued = null; // v2: a video load is not a timed start
       this.playAttempts = s.playing ? 1 : 0;
       this.suppress(TUNING.loadSuppressMs, true);
       return;
@@ -882,7 +1099,14 @@ export class SyncEngine {
     if (s.playing) {
       if (this.needsTap) return; // wait for the user's tap; keep the banner up
       const moving = st === PS.PLAYING || st === PS.BUFFERING;
-      if (this.startComp() && st === PS.PAUSED) {
+      if (this.v2 && !moving) {
+        // H2 (v2): seek only when the player would start more than the threshold off
+        const lead = this.leads();
+        const plan = planStart({ st, t, s, now: this.o.now(), duration: p.duration(), lead, threshold: SYNC_V2.startThreshold });
+        if (plan.seekTo !== null) p.seek(plan.seekTo);
+        this.startIssued = { kind: plan.kind, mono: this.mono() };
+        this.lastStart = { by: "remote", ...plan, lead: lead[plan.kind] };
+      } else if (this.startComp() && st === PS.PAUSED) {
         const goal = target + this.startLead;
         if (Math.abs(t - goal) > 0.05) p.seek(goal);
         this.playIssuedAt = this.mono();
@@ -895,6 +1119,7 @@ export class SyncEngine {
         this.playAttempts++;
       }
     } else {
+      this.startIssued = null; // v2: the start was cancelled
       if (this.needsTap) this.setNeedsTap(false);
       if (st === PS.PLAYING || st === PS.BUFFERING) p.pause();
       if (Math.abs(t - target) > LATENCY.pausedAlign) {

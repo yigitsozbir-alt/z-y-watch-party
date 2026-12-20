@@ -68,7 +68,8 @@ function createCore(backend: Backend, member: Member, onSnapshot: (s: EngineSnap
   const transport = backend.createTransport(member, device);
   const clock = new ServerClock(() => transport.serverNow());
   // The room renders only in the browser (after sign-in), so the URL can be read here.
-  // ?p4=0 counts only together with ?debug=1: without it P4 always stays on.
+  // ?p4=0 and ?sync=v2 count only together with ?debug=1: without it P4 always stays on
+  // and the v2 start prototype stays off.
   const settings = debugSettings();
   let probe: () => EngineDebugInfo | null = () => null;
   const debug = settings.debug
@@ -79,6 +80,7 @@ function createCore(backend: Backend, member: Member, onSnapshot: (s: EngineSnap
         send: (m) => transport.sendDebug(m),
         srv: () => clock.now(),
         probe: () => probe(),
+        build: process.env.NEXT_PUBLIC_ZY_BUILD ?? "",
       })
     : null;
   const engine = new SyncEngine({
@@ -96,6 +98,7 @@ function createCore(backend: Backend, member: Member, onSnapshot: (s: EngineSnap
     hidden: () => typeof document !== "undefined" && document.visibilityState === "hidden",
     trace: debug ? debug.onTrace : undefined,
     ...(settings.p4 ? {} : { startComp: false }),
+    ...(settings.sync === "v2" ? { syncV2: true } : {}),
   });
   if (debug) probe = () => engine.debugInfo();
   // Test builds only (compiled out otherwise): lets the e2e suite read the engine.

@@ -17,8 +17,13 @@ const nextConfig: NextConfig = {
   cacheComponents: true,
   partialPrefetching: true,
   poweredByHeader: false,
-  // Always defined at build time, so test-only branches are compiled out of real builds.
-  env: { NEXT_PUBLIC_ZY_TEST_MODE: process.env.NEXT_PUBLIC_ZY_TEST_MODE === "1" ? "1" : "0" },
+  env: {
+    // Always defined at build time, so test-only branches are compiled out of real builds.
+    NEXT_PUBLIC_ZY_TEST_MODE: process.env.NEXT_PUBLIC_ZY_TEST_MODE === "1" ? "1" : "0",
+    // ?debug=1&sync=v2: the build's commit (Vercel sets it while building; "" elsewhere), so the
+    // two phones' panels can tell a different build apart. A public commit id, not a secret.
+    NEXT_PUBLIC_ZY_BUILD: (process.env.VERCEL_GIT_COMMIT_SHA ?? "").replace(/[^0-9A-Za-z]/g, "").slice(0, 7),
+  },
   turbopack: {
     rules: {
       "*.css": {

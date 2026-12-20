@@ -1,7 +1,17 @@
 "use client";
 
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
-import { isCallStep, stateName, type DebugLog, type DebugRow, type DebugSnapshot, type DebugStep } from "@/lib/debug/measure";
+import {
+  isCallStep,
+  stateName,
+  type DebugLog,
+  type DebugRow,
+  type DebugSnapshot,
+  type DebugStep,
+  type SyncIdentity,
+  type SyncMismatch,
+} from "@/lib/debug/measure";
+import type { EngineDebugInfo, StartDecision, StartKind, SyncV2Info } from "@/lib/sync/engine";
 
 const KIND: Record<DebugRow["kind"], string> = { play: "Oynat", pause: "Durdur", seek: "Konum", video: "Video" };
 
@@ -75,12 +85,114 @@ function Steps({ steps }: { steps: DebugStep[] }) {
   );
 }
 
+/** The last drift and the corrections of this phone's engine (both modes). */
+function DriftLine({ e }: { e: EngineDebugInfo }) {
+  return (
+    <p>
+      Sapma (lastDrift):{" "}
+      <span data-testid="debug-drift">{signedMs(e.lastDrift === null ? null : e.lastDrift * 1000)}</span> · Düzeltme:{" "}
+      <span data-testid="debug-corrections">{e.corrections}</span>
+      <span className="text-dusk"> · {stateName(e.st)}</span>
+    </p>
+  );
+}
+
+/** The other phone's start, as its last ping answer gave it. */
+function syncLabel(s: SyncIdentity | null): string {
+  if (!s || s.mode === null) return "—";
+  if (s.mode === "v2") return `v2 (sürüm ${s.ver ?? "?"}${s.build ? `, derleme ${s.build}` : ""})`;
+  if (s.mode === "p4") return "eski başlatma, P4 açık";
+  if (s.mode === "p4off") return "eski başlatma, P4 kapalı (?p4=0)";
+  return s.mode;
+}
+
+function mismatchText(r: SyncMismatch, mine: SyncIdentity | null, partner: SyncIdentity | null): string {
+  switch (r) {
+    case "mode":
+      return "Karşı telefon v2 modunda değil: iki telefonda da adres ?debug=1&sync=v2 ile açılmalı, yoksa ölçümler karşılaştırılamaz.";
+    case "version":
+      return `v2 sürümleri farklı (bu: ${mine?.ver ?? "?"}, karşı: ${partner?.ver ?? "?"}): iki telefonda da sayfayı yenile.`;
+    case "build":
+      return `Derlemeler farklı (bu: ${mine?.build ?? "?"}, karşı: ${partner?.build ?? "?"}): iki telefonda da sayfayı yenile.`;
+    case "unknown":
+      return "Karşı telefon hangi modda olduğunu bildirmiyor (eski sürüm olabilir): iki telefonda da sayfayı yenile.";
+  }
+}
+
+const START_KIND: Record<StartKind, string> = { cold: "soğuk başlangıç", resume: "seek'siz devam", resumeSeek: "seek'li devam" };
+
+/** What the last start did: H1 for our own Play, H2's prediction for the room's play. */
+function lastStartText(d: StartDecision, threshold: number): string {
+  if (d.by === "own") {
+    return `bu telefonun Oynat'ı · ${START_KIND[d.kind]} · odanın zamanı ${ms(d.lead * 1000)} ileri başlatıldı · ${
+      d.seekTo === null ? "seek yok" : `seekTo(${sec(d.seekTo)})`
+    }`;
+  }
+  if (d.kind === "cold" || d.miss === null) {
+    return `karşıdan gelen · ${START_KIND[d.kind]} · seekTo(${sec(d.seekTo)}), ${ms(d.lead * 1000)} sonrasına`;
+  }
+  const limit = ms(threshold * 1000);
+  return d.seekTo === null
+    ? `karşıdan gelen · seek'siz başlasa tahmini fark ${signedMs(d.miss * 1000)} ≤ ${limit} → seek yok`
+    : `karşıdan gelen · seek'siz başlasa tahmini fark ${signedMs(d.miss * 1000)} > ${limit} → seekTo(${sec(d.seekTo)})`;
+}
+
+/** ?sync=v2: the prototype's mode and revision on both phones, what it learned and its last decision. */
+function V2Info({ snap, e, v }: { snap: DebugSnapshot; e: EngineDebugInfo; v: SyncV2Info }) {
+  const { mine, partner, mismatch } = snap.sync;
+  const last = v.last;
+  return (
+    <div className="space-y-0.5 tabular-nums" data-testid="debug-engine">
+      <p>
+        Başlatma:{" "}
+        <span className="font-semibold text-ivory" data-testid="debug-sync" data-mode="v2" data-ver={v.version}>
+          v2 deneme (sürüm {v.version}
+          {mine?.build ? `, derleme ${mine.build}` : ""})
+        </span>
+        {" · karşı: "}
+        <span data-testid="debug-partner-sync" data-mode={partner?.mode ?? ""}>
+          {syncLabel(partner)}
+        </span>
+      </p>
+      {mismatch.length > 0 && (
+        <p className="text-wine-200" data-testid="debug-sync-mismatch" data-reasons={mismatch.join(" ")}>
+          {mismatch.map((r) => mismatchText(r, mine, partner)).join(" ")}
+        </p>
+      )}
+      <p
+        data-testid="debug-v2-leads"
+        data-cold={Math.round(v.leads.cold * 1000)}
+        data-resume={Math.round(v.leads.resume * 1000)}
+        data-resume-seek={Math.round(v.leads.resumeSeek * 1000)}
+        data-samples={`${v.samples.cold},${v.samples.resume},${v.samples.resumeSeek}`}
+      >
+        Öğrenilen başlama: soğuk {ms(v.leads.cold * 1000)} ({v.samples.cold}) · seek&apos;siz {ms(v.leads.resume * 1000)} (
+        {v.samples.resume}) · seek&apos;li {ms(v.leads.resumeSeek * 1000)} ({v.samples.resumeSeek}) · seekLead{" "}
+        {ms(e.seekLead * 1000)}
+      </p>
+      <p
+        data-testid="debug-v2-last"
+        data-by={last?.by ?? ""}
+        data-kind={last?.kind ?? ""}
+        data-seek={last?.seekTo ?? ""}
+        data-miss={last?.miss === null || !last ? "" : Math.round(last.miss * 1000)}
+      >
+        Son başlatma: {last ? lastStartText(last, v.threshold) : "—"}
+      </p>
+      <DriftLine e={e} />
+    </div>
+  );
+}
+
 /** P4, the learned latencies, the last drift and the corrections of this phone's engine. */
 function EngineInfo({ snap }: { snap: DebugSnapshot }) {
   const e = snap.engine;
   if (!e) return <p className="text-dusk" data-testid="debug-engine">Oynatıcı hazır değil.</p>;
+  if (e.v2) return <V2Info snap={snap} e={e} v={e.v2} />;
   const partner = snap.offset.partnerP4;
-  const mismatch = partner !== null && partner !== e.startComp;
+  // a v2 phone reports P4 off: say what it really runs instead
+  const partnerV2 = snap.sync.partner?.mode === "v2";
+  const mismatch = !partnerV2 && partner !== null && partner !== e.startComp;
   return (
     <div className="space-y-0.5 tabular-nums" data-testid="debug-engine">
       <p>
@@ -89,23 +201,23 @@ function EngineInfo({ snap }: { snap: DebugSnapshot }) {
           {e.startComp ? "açık" : "kapalı (?p4=0)"}
         </span>
         {" · karşı: "}
-        <span data-testid="debug-partner-p4">{partner === null ? "—" : partner ? "açık" : "kapalı"}</span>
+        <span data-testid="debug-partner-p4">{partnerV2 ? "v2 (?sync=v2)" : partner === null ? "—" : partner ? "açık" : "kapalı"}</span>
       </p>
       {mismatch && (
         <p className="text-wine-200" data-testid="debug-p4-mismatch">
           P4 iki telefonda farklı: karşılaştırma için ikisinde de aynı olmalı.
         </p>
       )}
+      {partnerV2 && (
+        <p className="text-wine-200" data-testid="debug-partner-v2">
+          Karşı telefon v2 deneme modunda (?sync=v2), bu telefon değil: karşılaştırma için iki telefonda da aynı adres açılmalı.
+        </p>
+      )}
       <p>
         startLead <span data-testid="debug-start-lead">{ms(e.startLead * 1000)}</span> · seekLead {ms(e.seekLead * 1000)}
         {!e.startComp && <span className="text-dusk"> (P4 kapalı: startLead kullanılmıyor)</span>}
       </p>
-      <p>
-        Sapma (lastDrift):{" "}
-        <span data-testid="debug-drift">{signedMs(e.lastDrift === null ? null : e.lastDrift * 1000)}</span> · Düzeltme:{" "}
-        <span data-testid="debug-corrections">{e.corrections}</span>
-        <span className="text-dusk"> · {stateName(e.st)}</span>
-      </p>
+      <DriftLine e={e} />
     </div>
   );
 }
@@ -188,6 +300,12 @@ function Row({ r }: { r: DebugRow }) {
         {out && <Segment name="total" label="toplam" value={r.total} strong />}
       </dl>
       {r.origin === "db" && <p className="mt-1 text-[0.65rem] text-dusk">Veritabanı kopyası: ağ süresi ölçülmez.</p>}
+      {r.lead !== undefined && (
+        <p className="mt-1 text-[0.65rem] text-dusk" data-testid="debug-row-lead" data-lead={r.lead}>
+          v2: {out ? "odanın zamanı" : "gönderen, odanın zamanını"} gönderimden {ms(r.lead)} sonrasına başlattı; ağ süresine
+          eklendi.
+        </p>
+      )}
       <Steps steps={r.steps} />
     </li>
   );
@@ -289,6 +407,14 @@ export default function DebugPanel({ debug }: { debug: DebugLog }) {
         video konumu eksi bu telefonun aynı andaki konumu; saatlere dayanmaz, oynarken hata en çok gidiş-dönüşün yarısı ·
         Sapma: bu oynatıcı eksi odanın zaman çizgisi (sunucu saatiyle)
       </p>
+      {snap.engine?.v2 && (
+        <p className="text-[0.65rem] leading-snug text-dusk">
+          v2 (?sync=v2, deneme): Oynat&apos;a basan telefon seek yapmaz, odanın zamanını kendi öğrendiği başlama süresi kadar
+          ileri başlatır. Karşı telefon seek&apos;siz başlasa odadan ne kadar uzak kalacağını tahmin eder; fark{" "}
+          {ms(snap.engine.v2.threshold * 1000)}&apos;yi aşarsa seek yapar. Soğuk, seek&apos;siz ve seek&apos;li başlama
+          süreleri ayrı ayrı, son 5 ölçümün ortancasıyla öğrenilir. Sapma düzeltmesi ve duraklatılmış hizalama değişmedi.
+        </p>
+      )}
     </section>
   );
 }

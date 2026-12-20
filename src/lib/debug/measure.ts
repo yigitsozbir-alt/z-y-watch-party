@@ -14,7 +14,7 @@
  * Nothing is stored on the server; the log lives in this tab and can be copied as JSON.
  */
 
-import { PS, type EngineDebugInfo, type PlayerCall, type TraceEvent, type TraceKind } from "../sync/engine";
+import { PS, median, type EngineDebugInfo, type PlayerCall, type TraceEvent, type TraceKind } from "../sync/engine";
 
 /** The other phone's player, read when it answered our ping. */
 export interface PartnerPosition {
@@ -31,9 +31,25 @@ export interface PartnerPosition {
 
 export type DebugMessage =
   | { t: "ping"; id: string; from: string }
-  /** the answer: who answered, its P4 setting, and where its video is (once it has a player) */
-  | { t: "pong"; id: string; to: string; tab?: string; slot?: string; p4?: boolean; pos?: PartnerPosition }
-  | { t: "report"; to: string; eventId: string; net: number | null; engine: number | null; player: number | null };
+  /**
+   * the answer: who answered, its P4 setting, and where its video is (once it has a player);
+   * in ?sync=v2 also the start prototype's name, revision and the build's commit
+   */
+  | {
+      t: "pong";
+      id: string;
+      to: string;
+      tab?: string;
+      slot?: string;
+      p4?: boolean;
+      sync?: string;
+      ver?: number;
+      build?: string;
+      pos?: PartnerPosition;
+    }
+  | { t: "report"; to: string; eventId: string; net: number | null; engine: number | null; player: number | null }
+  /** ?sync=v2: the sender started the room's timeline `ms` after sending this play (H1) */
+  | { t: "lead"; from: string; eventId: string; ms: number };
 
 type PongMessage = Extract<DebugMessage, { t: "pong" }>;
 
@@ -74,6 +90,11 @@ export interface DebugRow {
   player: number | null;
   /** out: input -> the other phone's player shows it (ms), once its report arrived */
   total: number | null;
+  /**
+   * ?sync=v2 only (absent otherwise): the sender started the room's timeline this many ms
+   * after sending (H1; in: from the other phone's "lead" message). `net` already includes it.
+   */
+  lead?: number;
   /** what this phone's player was told and reported, until the next row (at most 15 s) */
   steps: DebugStep[];
 }
@@ -116,6 +137,34 @@ export interface OffsetSummary {
   partnerP4: boolean | null;
 }
 
+/** Which start a phone uses (?debug=1): its own engine's, or what its last ping answer said. */
+export interface SyncIdentity {
+  /** "v2": the ?sync=v2 prototype; "p4" / "p4off": the default start with P4 on / off (?p4=0); null: not reported */
+  mode: string | null;
+  /** v2's revision (SYNC_V2.version); null outside v2 */
+  ver: number | null;
+  /** v2: the build's commit (7 characters), "" when the build does not know it; null outside v2 */
+  build: string | null;
+}
+
+/**
+ * Why the two phones' measurements cannot be compared: another mode (or P4 setting),
+ * another v2 revision, another build, or the other phone does not say (an older build).
+ */
+export type SyncMismatch = "mode" | "version" | "build" | "unknown";
+
+/** The two phones' starts compared; nothing before the other phone has answered. */
+export function syncMismatch(mine: SyncIdentity, partner: SyncIdentity | null): SyncMismatch[] {
+  if (!partner) return [];
+  if (partner.mode === null) return ["unknown"];
+  if (partner.mode !== mine.mode) return ["mode"];
+  const out: SyncMismatch[] = [];
+  if (partner.ver !== mine.ver) out.push("version");
+  // a build that does not know its commit ("") cannot be told apart
+  if (mine.build && partner.build && mine.build !== partner.build) out.push("build");
+  return out;
+}
+
 export interface DebugSnapshot {
   rows: DebugRow[];
   rtt: { last: number | null; median: number | null; samples: number };
@@ -124,6 +173,8 @@ export interface DebugSnapshot {
   /** this phone's engine, read whenever the log changes (at least at every ping) */
   engine: EngineDebugInfo | null;
   offset: OffsetSummary;
+  /** which start each phone uses (mine: null until the engine can be read), and why they differ */
+  sync: { mine: SyncIdentity | null; partner: SyncIdentity | null; mismatch: SyncMismatch[] };
 }
 
 const ID_MAX = 64;
@@ -151,6 +202,11 @@ const isMs = (v: unknown): v is number => typeof v === "number" && Number.isFini
 const isMsOrNull = (v: unknown): v is number | null => v === null || isMs(v);
 const isIdOrNull = (v: unknown): v is string | null => v === null || isId(v);
 const isTab = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9]{1,16}$/.test(v);
+const isSyncName = (v: unknown): v is string => typeof v === "string" && /^[a-z0-9]{1,8}$/.test(v);
+const isVersion = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 1000;
+const isBuild = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9._-]{0,16}$/.test(v);
+/** a start lead (ms): at most SYNC_V2.maxLead, with room for rounding */
+const isLead = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 5000;
 const STATES = new Set<number>(Object.values(PS));
 
 function parsePosition(v: unknown): PartnerPosition | null {
@@ -185,6 +241,18 @@ export function parseDebugMessage(p: unknown): DebugMessage | null {
         if (typeof m.p4 !== "boolean") return null;
         out.p4 = m.p4;
       }
+      if (m.sync !== undefined) {
+        if (!isSyncName(m.sync)) return null;
+        out.sync = m.sync;
+      }
+      if (m.ver !== undefined) {
+        if (!isVersion(m.ver)) return null;
+        out.ver = m.ver;
+      }
+      if (m.build !== undefined) {
+        if (!isBuild(m.build)) return null;
+        out.build = m.build;
+      }
       if (m.pos !== undefined) {
         const pos = parsePosition(m.pos);
         if (!pos) return null;
@@ -196,16 +264,11 @@ export function parseDebugMessage(p: unknown): DebugMessage | null {
       return isId(m.to) && isId(m.eventId) && isMsOrNull(m.net) && isMsOrNull(m.engine) && isMsOrNull(m.player)
         ? { t: "report", to: m.to, eventId: m.eventId, net: m.net, engine: m.engine, player: m.player }
         : null;
+    case "lead":
+      return isId(m.from) && isId(m.eventId) && isLead(m.ms) ? { t: "lead", from: m.from, eventId: m.eventId, ms: m.ms } : null;
     default:
       return null;
   }
-}
-
-function median(xs: number[]): number | null {
-  if (xs.length === 0) return null;
-  const s = [...xs].sort((a, b) => a - b);
-  const mid = s.length >> 1;
-  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
 const round = (x: number) => Math.round(x * 10) / 10;
@@ -271,6 +334,14 @@ interface StepState {
   room: number | null;
 }
 
+/**
+ * One-way network time (ms). `net` keeps the raw `recvNow - at` (the other phone reports
+ * that); a v2 play's `at` lies `lead` ms after its send (H1), so that is added back.
+ */
+function netOf(net: number | null, lead: number | undefined): number | null {
+  return net === null || lead === undefined ? net : round(net + lead);
+}
+
 /** The row without this device's private bookkeeping (monotonic times, device ids). */
 function publicRow(r: RowState, steps: DebugStep[]): DebugRow {
   return {
@@ -281,10 +352,11 @@ function publicRow(r: RowState, steps: DebugStep[]): DebugRow {
     wall: r.wall,
     inputToSend: r.inputToSend,
     ownPlayer: r.ownPlayer,
-    net: r.net,
+    net: netOf(r.net, r.lead),
     engine: r.engine,
     player: r.player,
     total: r.total,
+    ...(r.lead !== undefined ? { lead: r.lead } : {}),
     steps,
   };
 }
@@ -302,6 +374,8 @@ export interface DebugLogOptions {
   probe?: () => EngineDebugInfo | null;
   /** random tag of this page load, copied into the JSON to pair the two phones' copies */
   tab?: string;
+  /** ?sync=v2: the build's commit, sent with the ping answers so that different builds show */
+  build?: string;
   newId: () => string;
 }
 
@@ -317,6 +391,10 @@ export class DebugLog {
   private recentTabs: string[] = [];
   private seenTabs = new Set<string>();
   private partnerP4: boolean | null = null;
+  /** the other phone's start, from its last answer */
+  private partnerSync: SyncIdentity | null = null;
+  /** ?sync=v2: the other phone's start leads by eventId ("lead" messages), until its row exists */
+  private leads = new Map<string, number>();
   private snap: DebugSnapshot;
   private listeners = new Set<() => void>();
 
@@ -328,6 +406,7 @@ export class DebugLog {
       partnerDebug: false,
       engine: null,
       offset: { last: null, lastSteady: null, median: null, samples: 0, bound: null, partnerTabs: 0, partnerP4: null },
+      sync: { mine: null, partner: null, mismatch: [] },
     };
   }
 
@@ -347,6 +426,13 @@ export class DebugLog {
     return this.o.probe ? this.o.probe() : null;
   }
 
+  /** this phone's start, read from its engine */
+  private mine(e: EngineDebugInfo | null): SyncIdentity | null {
+    if (!e) return null;
+    if (e.v2) return { mode: "v2", ver: e.v2.version, build: this.o.build ?? "" };
+    return { mode: e.startComp ? "p4" : "p4off", ver: null, build: null };
+  }
+
   // ------------------------------------------------------------- store API
   subscribe = (fn: () => void): (() => void) => {
     this.listeners.add(fn);
@@ -358,6 +444,8 @@ export class DebugLog {
   private changed(): void {
     const last = this.rtts.length ? this.rtts[this.rtts.length - 1] : null;
     const anchors = this.anchors();
+    const engine = this.probe();
+    const mine = this.mine(engine);
     this.snap = {
       rows: this.rows
         .slice(-SHOWN_ROWS)
@@ -365,8 +453,9 @@ export class DebugLog {
         .map((r) => publicRow(r, this.stepsOf(r, anchors))),
       rtt: { last, median: median(this.rtts), samples: this.rtts.length },
       partnerDebug: this.mono() - this.lastPong < 6000,
-      engine: this.probe(),
+      engine,
       offset: this.offsetSummary(),
+      sync: { mine, partner: this.partnerSync, mismatch: mine ? syncMismatch(mine, this.partnerSync) : [] },
     };
     this.listeners.forEach((fn) => fn());
   }
@@ -383,6 +472,8 @@ export class DebugLog {
   toJSON() {
     const eng = this.probe();
     const anchors = this.anchors();
+    const v2 = eng?.v2;
+    const mine = this.mine(eng);
     return {
       app: "zy-debug",
       version: 2,
@@ -402,6 +493,35 @@ export class DebugLog {
             corrections: eng.corrections,
           }
         : null,
+      // ?sync=v2 only: the prototype's learned start latencies and its last decision
+      ...(v2
+        ? {
+            sync: "v2",
+            build: this.o.build ?? "",
+            v2: {
+              version: v2.version,
+              thresholdMs: round(v2.threshold * 1000),
+              leadsMs: { cold: round(v2.leads.cold * 1000), resume: round(v2.leads.resume * 1000), resumeSeek: round(v2.leads.resumeSeek * 1000) },
+              samples: { ...v2.samples },
+              last: v2.last
+                ? {
+                    by: v2.last.by,
+                    kind: v2.last.kind,
+                    seekTo: r3(v2.last.seekTo),
+                    missMs: v2.last.miss === null ? null : round(v2.last.miss * 1000),
+                    leadMs: round(v2.last.lead * 1000),
+                  }
+                : null,
+            },
+          }
+        : {}),
+      // whenever either phone runs v2: what the other phone said, and why they differ
+      ...(v2 || this.partnerSync?.mode === "v2"
+        ? {
+            partnerSync: this.partnerSync ? { ...this.partnerSync } : null,
+            syncMismatch: mine ? syncMismatch(mine, this.partnerSync) : [],
+          }
+        : {}),
       rttMs: [...this.rtts],
       offsets: this.offsets.map((s) => ({ ...s, me: { ...s.me }, partner: { ...s.partner } })),
       rows: this.rows.map((r) => publicRow(r, this.stepsOf(r, anchors))),
@@ -468,7 +588,10 @@ export class DebugLog {
         total: null,
         anchor: e.inputMono,
         sendMono: e.sendMono,
+        ...(e.lead !== undefined ? { lead: e.lead } : {}),
       });
+      // v2: the other phone adds this back to its network time (its `at` lies ahead of the send)
+      if (e.lead !== undefined) this.o.send({ t: "lead", from: this.o.device, eventId: e.eventId, ms: e.lead });
     } else if (e.type === "received") {
       const live = e.source === "broadcast";
       this.add({
@@ -487,6 +610,7 @@ export class DebugLog {
         anchor: e.recvMono,
         recvMono: e.recvMono,
         from: e.from,
+        ...(live && this.leads.has(e.eventId) ? { lead: this.leads.get(e.eventId) } : {}),
       });
       this.report(this.rows[this.rows.length - 1]);
     } else if (e.type === "call" || e.type === "state") {
@@ -527,11 +651,19 @@ export class DebugLog {
     this.changed();
   }
 
-  /** The answer to a ping carries this phone's P4 setting and where its video is right now. */
+  /**
+   * The answer to a ping carries this phone's P4 setting and where its video is right now;
+   * in ?sync=v2 also the prototype's revision and the build, so the other phone can tell.
+   */
   private pong(id: string, to: string): PongMessage {
     const m: PongMessage = { t: "pong", id, to, tab: this.tab, slot: this.o.slot };
     const me = this.probe();
     if (me) m.p4 = me.startComp;
+    if (me?.v2) {
+      m.sync = "v2";
+      m.ver = me.v2.version;
+      m.build = this.o.build ?? "";
+    }
     if (me && me.vt !== null && me.st !== null && Number.isFinite(me.vt)) {
       m.pos = {
         vt: r3(Math.max(0, me.vt)) ?? 0,
@@ -626,6 +758,18 @@ export class DebugLog {
       if (m.from !== this.o.device) this.o.send(this.pong(m.id, m.from));
       return;
     }
+    if (m.t === "lead") {
+      if (m.from === this.o.device) return;
+      // the play may arrive before or after this message: keep it for the row
+      this.leads.set(m.eventId, m.ms);
+      if (this.leads.size > 20) this.leads.delete(this.leads.keys().next().value as string);
+      const r = this.row(m.eventId);
+      if (r && r.dir === "in" && r.origin === "broadcast" && r.lead === undefined) {
+        r.lead = m.ms;
+        this.changed();
+      }
+      return;
+    }
     if (m.to !== this.o.device) return;
     if (m.t === "pong") {
       // another tab of this same person answered: that is not the other phone
@@ -644,6 +788,11 @@ export class DebugLog {
         if (this.seenTabs.size < 8) this.seenTabs.add(m.tab);
       }
       if (m.p4 !== undefined) this.partnerP4 = m.p4;
+      this.partnerSync = {
+        mode: m.sync ?? (m.p4 === undefined ? null : m.p4 ? "p4" : "p4off"),
+        ver: m.ver ?? null,
+        build: m.build ?? null,
+      };
       if (m.pos) this.measure(m.pos, m.p4 ?? null, m.tab ?? null, sent.me, rtt);
     } else {
       const r = this.row(m.eventId);
@@ -651,9 +800,11 @@ export class DebugLog {
       r.net = m.net;
       r.engine = m.engine;
       r.player = m.player;
+      // v2: the reported network time is measured against our `at`, which lies `lead` after the send
+      const net = netOf(m.net, r.lead);
       r.total =
-        r.inputToSend !== null && m.net !== null && m.engine !== null && m.player !== null
-          ? round(r.inputToSend + m.net + m.engine + m.player)
+        r.inputToSend !== null && net !== null && m.engine !== null && m.player !== null
+          ? round(r.inputToSend + net + m.engine + m.player)
           : null;
     }
     this.changed();
@@ -662,13 +813,15 @@ export class DebugLog {
 
 /**
  * ?debug=1 turns the measurements on; only with it, ?p4=0 turns P4 off on this phone
- * to compare (P4 stays on otherwise). Browser only: on the server nothing is on.
+ * to compare (P4 stays on otherwise), and ?sync=v2 turns on the start prototype
+ * (SYNC_V2) in place of P4 (`sync` is left out otherwise). Browser only: on the server
+ * nothing is on.
  */
-export function debugSettings(search?: string): { debug: boolean; p4: boolean } {
+export function debugSettings(search?: string): { debug: boolean; p4: boolean; sync?: "v2" } {
   try {
     const q = new URLSearchParams(search ?? (typeof window === "undefined" ? "" : window.location.search));
     const debug = q.get("debug") === "1";
-    return { debug, p4: !(debug && q.get("p4") === "0") };
+    return { debug, p4: !(debug && q.get("p4") === "0"), ...(debug && q.get("sync") === "v2" ? { sync: "v2" as const } : {}) };
   } catch {
     return { debug: false, p4: true };
   }
