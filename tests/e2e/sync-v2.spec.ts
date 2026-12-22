@@ -50,7 +50,7 @@ async function seg(row: Locator, name: string): Promise<number | null> {
 
 interface EngineReading {
   startComp: boolean;
-  v2?: { version: number; samples: { cold: number; resume: number; resumeSeek: number } };
+  v2?: { version: number; samples: { cold: number; resume: number; resumeSeek: number; afterSeek: number } };
 }
 
 /** the engine in the page (test builds expose it as window.__zyEngine) */
@@ -85,12 +85,12 @@ test.describe("?debug=1&sync=v2 start prototype", () => {
     const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
     for (const page of [yigit, zumra]) {
       await expect(page.getByTestId("debug-sync")).toHaveAttribute("data-mode", "v2");
-      await expect(page.getByTestId("debug-sync")).toContainText("v2 deneme (sürüm 1");
+      await expect(page.getByTestId("debug-sync")).toContainText("v2 deneme (sürüm 3");
       await expect(page.getByTestId("debug-partner-sync")).toHaveAttribute("data-mode", "v2", { timeout: 8000 });
       await expect(page.getByTestId("debug-sync-mismatch")).toHaveCount(0);
       // the P4 line is replaced by the prototype's
       await expect(page.getByTestId("debug-p4")).toHaveCount(0);
-      expect(await engineOf(page)).toMatchObject({ startComp: false, v2: { version: 1 } });
+      expect(await engineOf(page)).toMatchObject({ startComp: false, v2: { version: 3 } });
     }
 
     await playAndPause(yigit, zumra);
@@ -123,7 +123,7 @@ test.describe("?debug=1&sync=v2 start prototype", () => {
     // each kind learned apart: the first play was cold (the cued video), the second a resume
     for (const page of [yigit, zumra]) {
       await expect(page.getByTestId("debug-v2-leads")).toHaveAttribute("data-samples", "1,1,0");
-      expect((await engineOf(page)).v2!.samples).toEqual({ cold: 1, resume: 1, resumeSeek: 0 });
+      expect((await engineOf(page)).v2!.samples).toEqual({ cold: 1, resume: 1, resumeSeek: 0, afterSeek: 0 });
     }
 
     // the copy names the mode, what v2 learned and the other phone
@@ -134,8 +134,8 @@ test.describe("?debug=1&sync=v2 start prototype", () => {
       app: "zy-debug",
       version: 2,
       sync: "v2",
-      v2: { version: 1, thresholdMs: 300, samples: { cold: 1, resume: 1, resumeSeek: 0 } },
-      partnerSync: { mode: "v2", ver: 1 },
+      v2: { version: 3, thresholdMs: 300, samples: { cold: 1, resume: 1, resumeSeek: 0 } },
+      partnerSync: { mode: "v2", ver: 3 },
       syncMismatch: [],
     });
   });
@@ -178,17 +178,20 @@ test.describe("?debug=1&sync=v2 start prototype", () => {
   test("?sync=v2 without ?debug=1 changes nothing: no panel, no debug traffic, P4 on, no v2", async ({ context }) => {
     const { yigit, zumra } = await pair(context, { yigit: "?sync=v2", zumra: "?sync=v2" });
     await zumra.evaluate(() => {
-      const w = window as unknown as { __dbgSeen: number };
-      w.__dbgSeen = 0;
+      const w = window as unknown as { __dbgSeen: number; __states: number; __starts: number };
+      w.__dbgSeen = w.__states = w.__starts = 0;
       const ch = new BroadcastChannel("zy-test-bus");
-      ch.onmessage = (e: MessageEvent<{ kind?: string }>) => {
+      ch.onmessage = (e: MessageEvent<{ kind?: string; payload?: object }>) => {
         if (e.data?.kind === "dbg") w.__dbgSeen++;
+        if (e.data?.kind !== "state") return;
+        w.__states++;
+        if ("start" in e.data.payload!) w.__starts++; // R5's note
       };
     });
     await playAndPause(yigit, zumra);
     await yigit.getByTestId("toggle-play").click();
     await expect.poll(async () => (await fake(zumra)).state).toBe(1);
-    await yigit.waitForTimeout(1000);
+    await yigit.waitForTimeout(2000); // longer than a v2 phone takes to measure its start
     for (const page of [yigit, zumra]) {
       await expect(page.getByTestId("debug-panel")).toHaveCount(0);
       const e = await engineOf(page);
@@ -196,5 +199,607 @@ test.describe("?debug=1&sync=v2 start prototype", () => {
       expect("v2" in e).toBe(false);
     }
     expect(await zumra.evaluate(() => (window as unknown as { __dbgSeen: number }).__dbgSeen)).toBe(0);
+    // the video, play, pause, play: each sent once, none with a start note
+    expect(await zumra.evaluate(() => (window as unknown as { __states: number }).__states)).toBe(4);
+    expect(await zumra.evaluate(() => (window as unknown as { __starts: number }).__starts)).toBe(0);
+  });
+});
+
+/** R3: a start record as the engine keeps it */
+interface StartRow {
+  by: string;
+  kind: string;
+  seekTo: number | null;
+  seek: { type: string; by: string; sinceMs: number; dist: number } | null;
+  windowMs: number;
+  lead: number;
+  resume: number;
+  ms: number | null;
+  slow: boolean | null;
+  pool: string | null;
+  end: string | null;
+  /** R5 */
+  sender: { kind: string | null; lead: number; learned: boolean } | null;
+  late: number | null;
+  off: number | null;
+  aligned: boolean | null;
+  agreed: boolean | null;
+}
+
+interface V2Reading {
+  samples: Record<string, number>;
+  leads: Record<string, number>;
+  window: { ms: number; obs: { gapMs: number; slow: boolean }[] };
+  starts: StartRow[];
+  aligns: number;
+}
+
+const v2Of = (page: Page) =>
+  page.evaluate(() => (window as unknown as { __zyEngine: { debugInfo(): { v2?: V2Reading } } }).__zyEngine.debugInfo().v2!);
+
+/** the newest start on this phone, once it has shown PLAYING */
+async function lastStarted(page: Page): Promise<StartRow> {
+  await expect.poll(async () => (await v2Of(page)).starts.at(-1)?.end ?? null).toBe("playing");
+  return (await v2Of(page)).starts.at(-1)!;
+}
+
+/** Yiğit's +10 s in the paused room, `waitMs` (0: none) and Play; both players end up playing */
+async function seekThenPlay(yigit: Page, zumra: Page, waitMs: number) {
+  await yigit.getByRole("button", { name: "10 saniye ileri" }).click();
+  if (waitMs > 0) await yigit.waitForTimeout(waitMs);
+  await yigit.getByTestId("toggle-play").click();
+  await expect.poll(async () => (await fake(zumra)).state).toBe(1);
+  await expect.poll(async () => (await fake(yigit)).state).toBe(1);
+}
+
+async function pauseBoth(yigit: Page, zumra: Page) {
+  await yigit.getByTestId("toggle-play").click();
+  await expect.poll(async () => (await fake(zumra)).state).toBe(2);
+  await expect.poll(async () => (await fake(yigit)).state).toBe(2);
+  await yigit.waitForTimeout(300);
+}
+
+const seekBuffer = (page: Page, ms: number | [number, number]) => page.evaluate((x) => window.__zyFake!.setSeekBuffer(x), ms);
+
+/** from now on, every different time the player of this page answers, in order (to a tenth of a second) */
+const watchShown = (page: Page) =>
+  page.evaluate(() => {
+    const seen: number[] = ((window as unknown as { __shown: number[] }).__shown = []);
+    const look = () => {
+      const t = Math.round(window.__zyFake!.player!.getCurrentTime() * 10) / 10;
+      if (seen.at(-1) !== t) seen.push(t);
+    };
+    look();
+    setInterval(look, 20);
+  });
+const shown = (page: Page) => page.evaluate(() => (window as unknown as { __shown: number[] }).__shown);
+
+test.describe("?debug=1&sync=v2: the start after a seek (R1-R4)", () => {
+  test("seek while paused, wait, play: the position has loaded, the start is taught resume on both phones", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await playAndPause(yigit, zumra);
+    for (const page of [yigit, zumra]) await seekBuffer(page, 700);
+    await seekThenPlay(yigit, zumra, 2000);
+    for (const [page, type] of [
+      [yigit, "app"],
+      [zumra, "room"],
+    ] as const) {
+      const s = await lastStarted(page);
+      expect(s).toMatchObject({ kind: "resume", seekTo: null, seek: { type, by: "yigit" }, slow: false, pool: "resume" });
+      expect(s.seek!.sinceMs).toBeGreaterThan(1900);
+      expect(s.ms!).toBeLessThan(400); // the fake's own 120 ms: the 700 ms load was over
+      const v = await v2Of(page);
+      expect(v.samples).toEqual({ cold: 1, resume: 1, resumeSeek: 0, afterSeek: 0 });
+      expect(v.window).toEqual({ ms: 0, obs: [{ gapMs: s.seek!.sinceMs, slow: false }] });
+      const row = page.getByTestId("debug-v2-start");
+      await expect(row).toHaveAttribute("data-kind", "resume");
+      await expect(row).toHaveAttribute("data-seek-type", type);
+      await expect(row).toHaveAttribute("data-pool", "resume");
+      await expect(row).toHaveAttribute("data-slow", "0");
+      await expect(page.getByTestId("debug-v2-window")).toHaveAttribute("data-window", "0");
+      await expect(page.getByTestId("debug-v2-window")).toHaveAttribute("data-window-obs", "1");
+      await expect(page.getByTestId("debug-v2-window")).toHaveAttribute("data-window-slow", "0");
+      await expect(page.getByTestId("debug-v2-leads")).toHaveAttribute("data-samples-after-seek", "0");
+    }
+    // the plain resume needed no seek on either phone (H1, H2)
+    const sent = rows(yigit, { dir: "out", kind: "play", origin: "app" }).first();
+    const received = rows(zumra, { dir: "in", kind: "play", origin: "broadcast" }).first();
+    await expect.poll(() => stepsOf(sent)).toEqual(["playVideo", "BUFFERING", "PLAYING"]);
+    await expect.poll(() => stepsOf(received)).toEqual(["playVideo", "BUFFERING", "PLAYING"]);
+  });
+
+  test("seek while paused and play at once: the slow start is taught afterSeek; then both phones expect it, and a waited one is a resume again", async ({
+    context,
+  }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await playAndPause(yigit, zumra);
+    for (const page of [yigit, zumra]) await seekBuffer(page, 1300);
+
+    // 1) Play 400 ms after the seek: the 1.3 s load is not over, the start takes about 1 s
+    await seekThenPlay(yigit, zumra, 400);
+    const windows: number[] = [];
+    for (const [page, type] of [
+      [yigit, "app"],
+      [zumra, "room"],
+    ] as const) {
+      const s = await lastStarted(page);
+      expect(s).toMatchObject({ kind: "resume", seek: { type, by: "yigit" }, slow: true, pool: "afterSeek" });
+      expect(s.ms!).toBeGreaterThan(600);
+      expect(s.ms!).toBeLessThan(1400);
+      const v = await v2Of(page);
+      expect(v.samples).toEqual({ cold: 1, resume: 0, resumeSeek: 0, afterSeek: 1 });
+      expect(v.leads.resume).toBe(0.25); // the slow start taught resume nothing
+      expect(v.leads.afterSeek).toBeCloseTo(s.ms! / 1000, 9);
+      expect(v.window.ms).toBeCloseTo(s.seek!.sinceMs + 1, 9); // just past the slow one
+      windows.push(v.window.ms);
+      // the panel: started as a resume (nothing learned about seeks yet), slow, so taught afterSeek
+      const row = page.getByTestId("debug-v2-start");
+      await expect(row).toHaveAttribute("data-kind", "resume");
+      await expect(row).toHaveAttribute("data-pool", "afterSeek");
+      await expect(row).toHaveAttribute("data-slow", "1");
+      await expect(row).toHaveAttribute("data-end", "playing");
+      await expect(row).toHaveAttribute("data-seek-type", type);
+      await expect(row).toHaveAttribute("data-ms", String(Math.round(s.ms!)));
+      await expect(row).toHaveAttribute("data-since-seek", String(Math.round(s.seek!.sinceMs)));
+      const win = page.getByTestId("debug-v2-window");
+      await expect(win).toHaveAttribute("data-window", String(Math.round(v.window.ms)));
+      await expect(win).toHaveAttribute("data-window-obs", "1");
+      await expect(win).toHaveAttribute("data-window-slow", "1");
+      const leads = page.getByTestId("debug-v2-leads");
+      await expect(leads).toHaveAttribute("data-after-seek", String(Math.round(v.leads.afterSeek * 1000)));
+      await expect(leads).toHaveAttribute("data-samples-after-seek", "1");
+    }
+    await pauseBoth(yigit, zumra);
+
+    // 2) Play at once, the load now varying (1.1-1.5 s): inside both windows, both phones plan the start after a seek
+    for (const page of [yigit, zumra]) await seekBuffer(page, [1100, 1500]);
+    await seekThenPlay(yigit, zumra, 0);
+    for (const [page, type, w] of [
+      [yigit, "app", windows[0]],
+      [zumra, "room", windows[1]],
+    ] as const) {
+      const s = await lastStarted(page);
+      expect(s).toMatchObject({ kind: "afterSeek", seekTo: null, seek: { type }, slow: true, pool: "afterSeek", windowMs: w });
+      expect(s.seek!.sinceMs).toBeLessThan(w);
+      expect(s.ms!).toBeGreaterThan(900);
+      const v = await v2Of(page);
+      expect(v.samples).toEqual({ cold: 1, resume: 0, resumeSeek: 0, afterSeek: 2 });
+      await expect(page.getByTestId("debug-v2-start")).toHaveAttribute("data-kind", "afterSeek");
+      await expect(page.getByTestId("debug-v2-start")).toHaveAttribute("data-pool", "afterSeek");
+      await expect(page.getByTestId("debug-v2-start")).toHaveAttribute("data-slow", "1");
+    }
+    // Yiğit's phone started the room its learned afterSeek latency ahead; neither player was sent anywhere
+    expect(await lastStart(yigit)).toEqual({ by: "own", kind: "afterSeek", seek: "", miss: null });
+    const z = await lastStart(zumra);
+    expect(z).toMatchObject({ by: "remote", kind: "afterSeek", seek: "" });
+    expect(Math.abs(z.miss!)).toBeLessThanOrEqual(300);
+    const sent = rows(yigit, { dir: "out", kind: "play", origin: "app" }).first();
+    const received = rows(zumra, { dir: "in", kind: "play", origin: "broadcast" }).first();
+    await expect.poll(() => stepsOf(sent)).toEqual(["playVideo", "BUFFERING", "PLAYING"]);
+    await expect.poll(() => stepsOf(received)).toEqual(["playVideo", "BUFFERING", "PLAYING"]);
+    const lead = Number(await received.getByTestId("debug-row-lead").getAttribute("data-lead"));
+    expect(lead).toBeGreaterThan(600);
+    await pauseBoth(yigit, zumra);
+
+    // 3) a seek, two seconds, Play: outside the window, planned and taught as a resume
+    for (const page of [yigit, zumra]) await seekBuffer(page, 700);
+    await seekThenPlay(yigit, zumra, 2000);
+    for (const page of [yigit, zumra]) {
+      const s = await lastStarted(page);
+      expect(s).toMatchObject({ kind: "resume", slow: false, pool: "resume" });
+      const v = await v2Of(page);
+      expect(v.samples).toEqual({ cold: 1, resume: 1, resumeSeek: 0, afterSeek: 2 });
+      // the two slow starts soon after a seek and the fine one two seconds after: the boundary between
+      expect(v.window.obs.map((o) => o.slow)).toEqual([true, true, false]);
+      expect(v.window.ms).toBeGreaterThan(v.window.obs[0].gapMs);
+      expect(v.window.ms).toBeLessThan(v.window.obs[2].gapMs);
+    }
+
+    // the copy: every start with its class, playVideo -> PLAYING, the seek before it and its pool
+    await zumra.getByRole("button", { name: "Kopyala (JSON)" }).click();
+    await expect(zumra.getByTestId("debug-copy-status")).toHaveText("Kopyalandı");
+    const json = JSON.parse(await zumra.evaluate(() => navigator.clipboard.readText())) as {
+      v2: { version: number; starts: Record<string, unknown>[]; window: { ms: number } };
+    };
+    expect(json.v2.version).toBe(3);
+    expect(json.v2.starts.map((x) => [x.kind, x.pool, (x.lastSeek as { type: string } | null)?.type ?? null])).toEqual([
+      ["cold", "cold", null],
+      ["resume", "afterSeek", "room"],
+      ["afterSeek", "afterSeek", "room"],
+      ["resume", "resume", "room"],
+    ]);
+    for (const x of json.v2.starts) expect(typeof x.playingMs).toBe("number");
+  });
+});
+
+test.describe("?debug=1&sync=v2: a seek in the paused room that takes long to load", () => {
+  test("+10 s twice: the players answer the old time until the new one has loaded, both taps count, nothing is taken for a scrub", async ({
+    context,
+  }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await playAndPause(yigit, zumra);
+    // longer than the quiet time after a seek (1.2 s): the engine gives the same seek again, and that must not start the load again
+    for (const page of [yigit, zumra]) {
+      await seekBuffer(page, 2000);
+      await watchShown(page);
+    }
+    const from = (await shown(yigit))[0];
+    const later = yigit.getByRole("button", { name: "10 saniye ileri" });
+    await later.click();
+    await later.click();
+    for (const page of [yigit, zumra]) {
+      await expect.poll(async () => (await sharedOf(page)).pos).toBeCloseTo(from + 20, 0);
+      // the old time, then the place both taps ask for: the first tap's place never showed
+      await expect.poll(async () => (await shown(page)).length).toBeGreaterThan(1);
+      expect((await shown(page))[1]).toBeCloseTo(from + 20, 0);
+    }
+    await yigit.waitForTimeout(600); // two ticks and more
+    for (const page of [yigit, zumra]) expect(await shown(page)).toHaveLength(2);
+    expect((await sharedOf(zumra)).eventId).toBe((await sharedOf(yigit)).eventId);
+    expect((await sharedOf(yigit)).pos).toBeCloseTo(from + 20, 0);
+    for (const page of [yigit, zumra]) await expect(rows(page, { dir: "out", kind: "seek", origin: "youtube" })).toHaveCount(0);
+  });
+});
+
+/** the room state a page holds, with R5's note */
+interface Held {
+  eventId: string;
+  playing: boolean;
+  pos: number;
+  at: number;
+  start?: { ver: number; kind: string | null; lead: number; began?: number };
+}
+
+const sharedOf = (page: Page) =>
+  page.evaluate(() => (window as unknown as { __zyEngine: { shared: Held } }).__zyEngine.shared);
+
+/**
+ * How near two phones get (ms): up to 300 ms apart is left alone, and the first seek a page makes to the
+ * other phone's start is given 300 ms where this player needs 100. Reading two pages adds a few.
+ */
+const TOGETHER = 350;
+
+/** how far ahead `b`'s video is of `a`'s (ms), each read on its own page and brought to the same moment */
+async function ahead(a: Page, b: Page): Promise<number> {
+  const read = (page: Page) =>
+    page.evaluate(() => ({ t: window.__zyFake!.snapshot().time, at: performance.timeOrigin + performance.now() }));
+  const [x, y] = await Promise.all([read(a), read(b)]);
+  return (y.t - x.t) * 1000 - (y.at - x.at);
+}
+
+/** the sender's real start is measured, told and sent back: both pages go by it */
+async function measured(yigit: Page, zumra: Page): Promise<Held> {
+  await expect.poll(async () => (await sharedOf(yigit)).start?.began ?? null).not.toBeNull();
+  const held = await sharedOf(yigit);
+  await expect.poll(async () => (await sharedOf(zumra)).start?.began ?? null).toBe(held.start!.began!);
+  await expect.poll(async () => (await v2Of(yigit)).starts.at(-1)!.agreed).toBe(true);
+  return held;
+}
+
+/** how far apart the two rooms' timelines are (ms), whatever the players show */
+async function roomsApart(a: Page, b: Page): Promise<number> {
+  const read = (page: Page) =>
+    page.evaluate(() => ({
+      t: (window as unknown as { __zyEngine: { debugInfo(): { room: number } } }).__zyEngine.debugInfo().room,
+      at: performance.timeOrigin + performance.now(),
+    }));
+  const [x, y] = await Promise.all([read(a), read(b)]);
+  return (y.t - x.t) * 1000 - (y.at - x.at);
+}
+
+interface Wire {
+  /** every message this late (ms) */
+  delay?: number;
+  /** a play sent once more (its measured start) is lost while window.__loseAgain is not false */
+  loseAgain?: boolean;
+  /** as the revision before sends: no note, no second message, and its number in the ping answers */
+  revision?: number;
+}
+
+/** What a page sends on the room channel, as a slow or lossy network or another revision would. Call before login. */
+const wire = (page: Page, o: Wire) =>
+  page.addInitScript((w) => {
+    const post = BroadcastChannel.prototype.postMessage;
+    const sent = new Set<string>();
+    BroadcastChannel.prototype.postMessage = function (m: { kind: string; payload: Record<string, unknown> }) {
+      let payload = m.payload;
+      if (m.kind === "state") {
+        const id = payload.eventId as string;
+        const again = sent.has(id);
+        sent.add(id);
+        if (again && w.loseAgain && (window as unknown as { __loseAgain?: boolean }).__loseAgain !== false) return;
+        if (w.revision) {
+          if (again) return;
+          payload = { ...payload };
+          delete payload.start;
+        }
+      }
+      if (m.kind === "dbg" && payload.t === "pong" && w.revision) payload = { ...payload, ver: w.revision };
+      if (w.delay) setTimeout(() => post.call(this, { ...m, payload }), w.delay);
+      else post.call(this, { ...m, payload });
+    };
+  }, o);
+
+async function wiredPair(context: BrowserContext, o: { yigit: Wire; zumra: Wire }) {
+  const yigit = await context.newPage();
+  const zumra = await context.newPage();
+  await wire(yigit, o.yigit);
+  await wire(zumra, o.zumra);
+  await login(yigit, "Yiğit", V2);
+  await login(zumra, "Zümra", V2);
+  await expect(yigit.getByTestId("presence-zumra")).toHaveAttribute("data-online", "true");
+  await expect(zumra.getByTestId("presence-yigit")).toHaveAttribute("data-online", "true");
+  return { yigit, zumra };
+}
+
+test.describe("?debug=1&sync=v2: one start for both phones (R5)", () => {
+  test("only the sender has learned slow starts after a seek: the other phone makes the same start, then joins the measured one", async ({
+    context,
+  }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await playAndPause(yigit, zumra);
+    // the histories, from a real play 0.4 s after a seek: Yiğit's phone still loads, Zümra's does not
+    await seekBuffer(yigit, 1500);
+    await seekThenPlay(yigit, zumra, 400);
+    expect(await lastStarted(yigit)).toMatchObject({ slow: true, pool: "afterSeek" });
+    expect(await lastStarted(zumra)).toMatchObject({ slow: false, pool: "resume" });
+    await measured(yigit, zumra);
+    await pauseBoth(yigit, zumra);
+    const before = (await v2Of(zumra)).aligns;
+
+    await seekBuffer(yigit, 900);
+    const from = (await fake(yigit)).time;
+    await seekThenPlay(yigit, zumra, 0);
+    const y = await lastStarted(yigit);
+    const z = await lastStarted(zumra);
+    expect(y).toMatchObject({ by: "own", kind: "afterSeek", sender: null });
+    // Zümra's phone would have planned a resume; it made Yiğit's start, with that latency, and no seek
+    expect(z).toMatchObject({ by: "remote", kind: "afterSeek", seekTo: null, lead: y.lead, sender: { kind: "afterSeek", lead: y.lead * 1000 } });
+    // Play came before Yiğit's page had seen the new position: the room still starts from there
+    expect((await sharedOf(yigit)).pos).toBeCloseTo(from + 10, 1);
+
+    // Yiğit's video starts about 900 ms after Zümra's: Zümra's page hears when, and moves once
+    const held = await measured(yigit, zumra);
+    expect(held.start!.began).not.toBe(held.at);
+    await expect.poll(async () => (await v2Of(zumra)).aligns).toBe(before + 1);
+    await yigit.waitForTimeout(1500);
+    expect(Math.abs(await ahead(yigit, zumra))).toBeLessThan(TOGETHER);
+    const line = zumra.getByTestId("debug-v2-together");
+    await expect(line).toHaveAttribute("data-sender", "afterSeek");
+    await expect(line).toHaveAttribute("data-sender-lead", String(Math.round(y.lead * 1000)));
+    await expect(line).toHaveAttribute("data-aligned", "1");
+    expect(Number(await line.getAttribute("data-off"))).toBeGreaterThan(300);
+    await expect(line).toHaveAttribute("data-agreed", "");
+    await expect(line).toContainText("bir kez hizalandı");
+    const own = yigit.getByTestId("debug-v2-together");
+    await expect(own).toHaveAttribute("data-sender", "");
+    await expect(own).toHaveAttribute("data-late", /^-?\d+$/);
+    await expect(own).toHaveAttribute("data-agreed", "1");
+    await expect(own).toContainText("karşı telefon da buna göre");
+    for (const x of [line, own]) {
+      await expect(x).toHaveAttribute("data-current", "1");
+      await expect(x).not.toContainText("önceki başlatma");
+    }
+    expect(Math.abs(await roomsApart(yigit, zumra))).toBeLessThan(50);
+    // what Zümra's player was told: just playVideo, then that one seek; nothing was taken for a scrub
+    const received = rows(zumra, { dir: "in", kind: "play", origin: "broadcast" }).first();
+    await expect.poll(async () => (await stepsOf(received)).slice(0, 4)).toEqual(["playVideo", "BUFFERING", "PLAYING", "seekTo"]);
+    for (const page of [yigit, zumra]) await expect(rows(page, { dir: "out", kind: "seek", origin: "youtube" })).toHaveCount(0);
+
+    // paused again: the line still tells of that start, and says that it is over
+    await pauseBoth(yigit, zumra);
+    for (const x of [line, own]) {
+      await expect(x).toHaveAttribute("data-current", "0");
+      await expect(x).toContainText("(önceki başlatma)");
+    }
+  });
+
+  test("only the receiver has learned slow starts after a seek: no needless seek, both start alike", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await playAndPause(yigit, zumra);
+    await seekBuffer(zumra, 1500);
+    await seekThenPlay(yigit, zumra, 400);
+    expect(await lastStarted(yigit)).toMatchObject({ slow: false, pool: "resume" });
+    expect(await lastStarted(zumra)).toMatchObject({ slow: true, pool: "afterSeek" });
+    await measured(yigit, zumra);
+    await pauseBoth(yigit, zumra);
+    const before = (await v2Of(zumra)).aligns;
+
+    await seekBuffer(zumra, 0);
+    await seekThenPlay(yigit, zumra, 0);
+    const y = await lastStarted(yigit);
+    const z = await lastStarted(zumra);
+    expect(y).toMatchObject({ by: "own", kind: "resume" });
+    // inside the window Zümra's phone has learned: alone it would have planned the slow start and seeked ahead
+    expect(z.seek!.sinceMs).toBeLessThan(z.windowMs);
+    expect(z).toMatchObject({ by: "remote", kind: "resume", seekTo: null, sender: { kind: "resume", lead: y.lead * 1000 } });
+    await measured(yigit, zumra);
+    await expect.poll(async () => (await v2Of(zumra)).starts.at(-1)!.aligned).toBe(false);
+    expect((await v2Of(zumra)).aligns).toBe(before);
+    expect(Math.abs(await ahead(yigit, zumra))).toBeLessThan(TOGETHER);
+    const received = rows(zumra, { dir: "in", kind: "play", origin: "broadcast" }).first();
+    expect(await stepsOf(received)).toEqual(["playVideo", "BUFFERING", "PLAYING"]);
+  });
+
+  test("the note never reaches the database; a phone that reloads gets the measured start from the other one", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await playAndPause(yigit, zumra);
+    await yigit.getByTestId("toggle-play").click();
+    const held = await measured(yigit, zumra);
+    const row = await yigit.evaluate(() => JSON.parse(localStorage.getItem("zy-test-state")!) as Record<string, unknown>);
+    expect(row).toMatchObject({ eventId: held.eventId, playing: true });
+    expect("start" in row).toBe(false);
+    // saved once, when it was pressed; neither the measured start nor the other phone's answer was handed to the database
+    const saves = (page: Page) =>
+      page.evaluate((id) => {
+        const all = (window as unknown as { __zySaved?: Held[] }).__zySaved ?? [];
+        return all.filter((s) => s.eventId === id).map((s) => s.start?.began ?? null);
+      }, held.eventId);
+    expect(await saves(yigit)).toEqual([null]);
+    expect(await saves(zumra)).toEqual([]);
+
+    for (const [back, other] of [
+      [zumra, yigit],
+      [yigit, zumra], // the phone whose play it is, too
+    ] as const) {
+      await back.reload();
+      await expect.poll(async () => (await fake(back)).state).toBe(1);
+      await expect.poll(async () => (await sharedOf(back)).start?.began ?? null).toBe(held.start!.began!);
+      expect((await sharedOf(back)).eventId).toBe(held.eventId);
+      await back.waitForTimeout(2500);
+      expect(Math.abs(await ahead(other, back))).toBeLessThan(TOGETHER);
+    }
+  });
+
+  test("a play on YouTube's own controls: the other phone starts by what it has learned, then joins the measured start", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await playAndPause(yigit, zumra);
+    await yigit.waitForTimeout(1000); // past the quiet time after the app's pause
+    await yigit.evaluate(() => window.__zyFake!.userPlay());
+    await expect.poll(async () => (await fake(zumra)).state).toBe(1);
+    // Yiğit's player was playing before the room knew: there is no planned start to tell of
+    const z = await lastStarted(zumra);
+    expect(z).toMatchObject({ by: "remote", sender: { kind: null, lead: 0, learned: false } });
+    await expect.poll(async () => (await sharedOf(zumra)).start?.began ?? null).not.toBeNull();
+    expect((await sharedOf(yigit)).start!.began).toBe((await sharedOf(zumra)).start!.began);
+    await yigit.waitForTimeout(1500);
+    expect(Math.abs(await roomsApart(yigit, zumra))).toBeLessThan(50);
+    expect(Math.abs(await ahead(yigit, zumra))).toBeLessThan(TOGETHER);
+    const line = zumra.getByTestId("debug-v2-together");
+    await expect(line).toHaveAttribute("data-sender", "playing");
+    await expect(line).toContainText("zaten oynuyordu");
+  });
+
+  test("a page in the background and back, on either phone: its player joins the common start again", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await playAndPause(yigit, zumra);
+    // Yiğit's start is about 700 ms late, so the common timeline is not the plan
+    await seekBuffer(yigit, 700);
+    await seekThenPlay(yigit, zumra, 0);
+    const held = await measured(yigit, zumra);
+    expect(held.start!.began! - held.at).toBeGreaterThan(300);
+    for (const [away, other] of [
+      [zumra, yigit],
+      [yigit, zumra], // the phone whose play it is, too
+    ] as const) {
+      // what iOS does: the page is hidden, and its video paused
+      const show = (state: "hidden" | "visible") =>
+        away.evaluate((v) => {
+          Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
+          if (v === "hidden") window.__zyFake!.userPause();
+          document.dispatchEvent(new Event("visibilitychange"));
+        }, state);
+      await show("hidden");
+      await away.waitForTimeout(1500);
+      expect((await fake(away)).state).toBe(2);
+      expect((await fake(other)).state).toBe(1); // that pause is nobody's
+      await show("visible");
+      await expect.poll(async () => (await fake(away)).state).toBe(1);
+      await away.waitForTimeout(2500);
+      expect((await sharedOf(away)).eventId).toBe(held.eventId);
+      expect(Math.abs(await roomsApart(yigit, zumra))).toBeLessThan(50);
+      expect(Math.abs(await ahead(other, away))).toBeLessThan(TOGETHER);
+    }
+  });
+
+  test("v2 with the default start: no note counts on either side, and both panels say the modes differ", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: "?debug=1" });
+    await playAndPause(yigit, zumra);
+    // Yiğit's play carries the note; the default start on Zümra's phone does what it always did (P4: seek ahead, then play)
+    await yigit.getByTestId("toggle-play").click();
+    await expect.poll(async () => (await fake(zumra)).state).toBe(1);
+    const received = rows(zumra, { dir: "in", kind: "play", origin: "broadcast" }).first();
+    await expect.poll(async () => (await stepsOf(received)).slice(0, 2)).toEqual(["seekTo", "playVideo"]);
+    await pauseBoth(yigit, zumra);
+    // Zümra's play carries none: Yiğit's phone decides alone and says so
+    await zumra.getByTestId("toggle-play").click();
+    await expect.poll(async () => (await fake(yigit)).state).toBe(1);
+    expect(await lastStarted(yigit)).toMatchObject({ by: "remote", sender: null, late: null, off: null, aligned: null });
+    expect((await sharedOf(yigit)).start).toBeUndefined();
+    await expect(yigit.getByTestId("debug-v2-together")).toContainText("başlatma bilgisi yok");
+    await expect(yigit.getByTestId("debug-sync-mismatch")).toHaveAttribute("data-reasons", "mode", { timeout: 8000 });
+    await expect(zumra.getByTestId("debug-partner-v2")).toBeVisible({ timeout: 8000 });
+  });
+
+  test("a slow channel, 450 ms each way, and different histories: the late play is sent ahead once, then both are together", async ({ context }) => {
+    const { yigit, zumra } = await wiredPair(context, { yigit: { delay: 450 }, zumra: { delay: 450 } });
+    await playAndPause(yigit, zumra);
+    await yigit.waitForTimeout(500); // the pause is there too
+    await seekBuffer(yigit, 1500);
+    await seekThenPlay(yigit, zumra, 400);
+    expect(await lastStarted(yigit)).toMatchObject({ slow: true, pool: "afterSeek" });
+    await measured(yigit, zumra);
+    await pauseBoth(yigit, zumra);
+    await yigit.waitForTimeout(500);
+
+    await seekBuffer(yigit, 900);
+    await seekThenPlay(yigit, zumra, 0);
+    const y = await lastStarted(yigit);
+    const z = await lastStarted(zumra);
+    // 450 ms on the way: Zümra's phone would have started that far behind, so its player was sent ahead first
+    expect(z).toMatchObject({ by: "remote", kind: "resumeSeek", sender: { kind: "afterSeek", lead: y.lead * 1000, learned: true } });
+    expect(z.seekTo).not.toBeNull();
+    await measured(yigit, zumra);
+    await yigit.waitForTimeout(2000);
+    expect(Math.abs(await roomsApart(yigit, zumra))).toBeLessThan(50);
+    expect(Math.abs(await ahead(yigit, zumra))).toBeLessThan(TOGETHER);
+    for (const page of [yigit, zumra]) {
+      expect((await v2Of(page)).aligns).toBeLessThanOrEqual(2);
+      await expect(rows(page, { dir: "out", kind: "seek", origin: "youtube" })).toHaveCount(0);
+    }
+  });
+
+  test("the revision before on the other phone: no note either way, both stay on the plan, and the panels say why", async ({ context }) => {
+    // Yiğit's page hears what such a phone sends, Zümra's what such a phone would understand of v3
+    const { yigit, zumra } = await wiredPair(context, { yigit: { revision: 3 }, zumra: { revision: 2 } });
+    await playAndPause(yigit, zumra);
+    await yigit.getByTestId("toggle-play").click();
+    await expect.poll(async () => (await sharedOf(yigit)).start?.began ?? null).not.toBeNull(); // measured, and told
+    expect((await sharedOf(zumra)).eventId).toBe((await sharedOf(yigit)).eventId);
+    expect((await sharedOf(zumra)).start).toBeUndefined();
+    expect(await lastStarted(zumra)).toMatchObject({ by: "remote", sender: null, off: null, aligned: null });
+    await yigit.waitForTimeout(500);
+    expect(await lastStarted(yigit)).toMatchObject({ by: "own", agreed: false });
+    // Yiğit's phone keeps to the plan, which is all the other one knows
+    expect(Math.abs(await roomsApart(yigit, zumra))).toBeLessThan(50);
+    expect(Math.abs(await ahead(yigit, zumra))).toBeLessThan(TOGETHER);
+    await expect(yigit.getByTestId("debug-v2-together")).toHaveAttribute("data-agreed", "0");
+    await expect(yigit.getByTestId("debug-v2-together")).toContainText("karşı telefonun onayı yok");
+    await expect(zumra.getByTestId("debug-v2-together")).toContainText("başlatma bilgisi yok");
+    await expect(yigit.getByTestId("debug-sync-mismatch")).toHaveAttribute("data-reasons", "version", { timeout: 8000 });
+    await expect(yigit.getByTestId("debug-sync-mismatch")).toContainText("bu: 3, karşı: 2");
+  });
+
+  test("the measured start is lost: both stay on the plan; after a reconnect both go by it and are together", async ({ context }) => {
+    const { yigit, zumra } = await wiredPair(context, { yigit: { loseAgain: true }, zumra: {} });
+    await playAndPause(yigit, zumra);
+    // Yiğit's start is about 900 ms late, and that phone does not know it yet
+    await seekBuffer(yigit, 900);
+    await seekThenPlay(yigit, zumra, 0);
+    await expect.poll(async () => (await sharedOf(yigit)).start?.began ?? null).not.toBeNull();
+    await yigit.waitForTimeout(1000);
+    expect((await sharedOf(zumra)).start!.began).toBeUndefined();
+    expect(await lastStarted(yigit)).toMatchObject({ agreed: false });
+    expect(Math.abs(await roomsApart(yigit, zumra))).toBeLessThan(50);
+    const aligns = (await v2Of(zumra)).aligns;
+
+    // the channel is fine again, and Zümra's connection drops and comes back
+    await yigit.evaluate(() => ((window as unknown as { __loseAgain: boolean }).__loseAgain = false));
+    await zumra.evaluate(() => {
+      Object.defineProperty(navigator, "onLine", { configurable: true, get: () => false });
+      window.dispatchEvent(new Event("offline"));
+    });
+    await expect(zumra.getByTestId("connection-banner")).toBeVisible();
+    await zumra.evaluate(() => {
+      Object.defineProperty(navigator, "onLine", { configurable: true, get: () => true });
+      window.dispatchEvent(new Event("online"));
+    });
+    await measured(yigit, zumra);
+    await expect.poll(async () => (await v2Of(zumra)).starts.at(-1)!.aligned).toBe(true);
+    expect((await v2Of(zumra)).aligns).toBe(aligns + 1);
+    await yigit.waitForTimeout(1500);
+    expect(Math.abs(await roomsApart(yigit, zumra))).toBeLessThan(50);
+    expect(Math.abs(await ahead(yigit, zumra))).toBeLessThan(TOGETHER);
   });
 });

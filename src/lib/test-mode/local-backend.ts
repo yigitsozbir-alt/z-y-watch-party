@@ -184,15 +184,22 @@ function createTransport(member: Member, device: string): RoomTransport {
     async loadState() {
       assertOnline();
       await sleep(40);
-      const s = readJson<unknown>(STATE_KEY, null);
+      const row = readJson<object | null>(STATE_KEY, null);
+      // like the real table, which does not know the phone a state came from
+      const s: unknown = row && { ...row, by: "", device: "" };
       return isPlaybackState(s) ? s : null;
     },
     async saveState(s: PlaybackState) {
       assertOnline();
       await sleep(40);
-      const cur = readJson<PlaybackState | null>(STATE_KEY, null);
+      const cur = readJson<{ at: number } | null>(STATE_KEY, null);
       const at = Math.min(s.at, realNow() + 5000);
-      if (!cur || cur.at <= at) localStorage.setItem(STATE_KEY, JSON.stringify({ ...s, at }));
+      // what this page saved, for the tests: everything it was handed
+      const w = window as unknown as { __zySaved?: PlaybackState[] };
+      (w.__zySaved ??= []).push({ ...s });
+      // the columns zy_set_state writes; the start note (?debug=1&sync=v2) travels only in the broadcast
+      const row = { videoId: s.videoId, playing: s.playing, pos: s.pos, at, eventId: s.eventId };
+      if (!cur || cur.at <= at) localStorage.setItem(STATE_KEY, JSON.stringify(row));
     },
     async loadMessages(limit) {
       assertOnline();

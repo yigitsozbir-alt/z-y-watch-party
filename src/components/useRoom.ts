@@ -98,7 +98,8 @@ function createCore(backend: Backend, member: Member, onSnapshot: (s: EngineSnap
     hidden: () => typeof document !== "undefined" && document.visibilityState === "hidden",
     trace: debug ? debug.onTrace : undefined,
     ...(settings.p4 ? {} : { startComp: false }),
-    ...(settings.sync === "v2" ? { syncV2: true } : {}),
+    // v2: the measured start of our own play goes out on the channel only, never to the database
+    ...(settings.sync === "v2" ? { syncV2: true, announce: (s: PlaybackState) => transport.sendState(s) } : {}),
   });
   if (debug) probe = () => engine.debugInfo();
   // Test builds only (compiled out otherwise): lets the e2e suite read the engine.

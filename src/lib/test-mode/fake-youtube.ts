@@ -6,7 +6,13 @@
  *  - async state callbacks (BUFFERING -> PLAYING),
  *  - seekTo() on a cued video starts playback,
  *  - optional iOS-style autoplay blocking (?autoplay=blocked): playback only
- *    starts inside a user gesture, after which the element stays unlocked.
+ *    starts inside a user gesture, after which the element stays unlocked,
+ *  - an optional load after a seek on a paused player (__zyFake.setSeekBuffer, 0 by
+ *    default): a start before it is done waits for the rest, as a phone does when the
+ *    new position is not loaded yet; a fixed time or a random one from a range. Until it
+ *    is done getCurrentTime() still answers the old position (the real page hears of the
+ *    new one when it has loaded, or with the next state change), and the same seek again
+ *    is ignored, as YouTube's player ignores it.
  * Clicking the fake player toggles playback like tapping YouTube's own controls.
  */
 
@@ -43,6 +49,8 @@ declare global {
       userPlay(): void;
       userPause(): void;
       userSeek(t: number): void;
+      /** ms a seek on a paused player takes to load: fixed, or random in [min, max]; 0 (default): none */
+      setSeekBuffer(ms: number | [number, number]): void;
       snapshot(): { state: number; time: number; videoId: string | null; unlocked: boolean };
     };
   }
@@ -57,6 +65,12 @@ class FakePlayer implements YTPlayer {
   private el: HTMLDivElement;
   private timer: ReturnType<typeof setInterval>;
   private pending: ReturnType<typeof setTimeout>[] = [];
+  /** the load a seek on a paused player starts (ms) */
+  private seekBuffer: number | [number, number] = 0;
+  /** performance.now() when the position a paused seek went to is loaded */
+  private loadedAt = 0;
+  /** what getCurrentTime() still answers while that loads */
+  private shown = 0;
 
   constructor(
     target: HTMLElement,
@@ -119,9 +133,21 @@ class FakePlayer implements YTPlayer {
     this.freeze();
     this.st = S.BUFFERING;
     this.fire(S.BUFFERING);
-    this.later(120, () => {
+    // a paused seek's load still running: the start waits for the rest of it
+    const loading = Math.max(0, this.loadedAt - performance.now());
+    this.later(120 + loading, () => {
       if (this.st === S.BUFFERING) this.setState(S.PLAYING);
     });
+  }
+
+  /** paused, and the position the last seek went to has not loaded yet */
+  private loading(): boolean {
+    return this.st === S.PAUSED && performance.now() < this.loadedAt;
+  }
+
+  private drawSeekBuffer(): number {
+    const b = this.seekBuffer;
+    return typeof b === "number" ? b : b[0] + Math.random() * (b[1] - b[0]);
   }
 
   private render() {
@@ -141,12 +167,14 @@ class FakePlayer implements YTPlayer {
   loadVideoById(args: { videoId: string; startSeconds?: number }) {
     this.id = args.videoId;
     this.base = args.startSeconds ?? 0;
+    this.loadedAt = 0;
     this.setState(S.UNSTARTED);
     this.startPlaying();
   }
   cueVideoById(args: { videoId: string; startSeconds?: number }) {
     this.id = args.videoId;
     this.base = args.startSeconds ?? 0;
+    this.loadedAt = 0;
     this.st = S.CUED;
     this.later(30, () => this.fire(S.CUED));
   }
@@ -161,7 +189,10 @@ class FakePlayer implements YTPlayer {
   }
   seekTo(seconds: number) {
     const wasPlaying = this.st === S.PLAYING || this.st === S.BUFFERING;
-    this.base = Math.max(0, Math.min(DURATION, seconds));
+    const to = Math.max(0, Math.min(DURATION, seconds));
+    if (this.loading() && to === this.base) return;
+    const shown = this.getCurrentTime();
+    this.base = to;
     if (this.st === S.PLAYING) this.since = performance.now();
     if (this.st === S.CUED || this.st === S.UNSTARTED || this.st === S.ENDED) {
       this.startPlaying();
@@ -171,10 +202,14 @@ class FakePlayer implements YTPlayer {
       this.later(100, () => {
         if (this.st === S.BUFFERING) this.setState(S.PLAYING);
       });
+    } else {
+      // paused: silent, as before; the new position loads in the background
+      this.loadedAt = performance.now() + this.drawSeekBuffer();
+      this.shown = shown;
     }
   }
   getCurrentTime() {
-    return this.time();
+    return this.loading() ? this.shown : this.time();
   }
   getDuration() {
     return this.id ? DURATION : 0;
@@ -204,6 +239,10 @@ class FakePlayer implements YTPlayer {
   userSeek(t: number) {
     this.seekTo(t);
   }
+  setSeekBuffer(ms: number | [number, number]) {
+    const ok = (x: number) => Number.isFinite(x) && x >= 0;
+    if (typeof ms === "number" ? ok(ms) : ok(ms[0]) && ok(ms[1]) && ms[0] <= ms[1]) this.seekBuffer = ms;
+  }
   snapshot() {
     return { state: this.st, time: this.time(), videoId: this.id, unlocked: this.unlocked };
   }
@@ -224,6 +263,7 @@ export function installFakeYouTube(): void {
       userPlay: () => window.__zyFake?.player?.userPlay(),
       userPause: () => window.__zyFake?.player?.userPause(),
       userSeek: (t) => window.__zyFake?.player?.userSeek(t),
+      setSeekBuffer: (ms) => window.__zyFake?.player?.setSeekBuffer(ms),
       snapshot: () =>
         window.__zyFake?.player?.snapshot() ?? { state: -2, time: 0, videoId: null, unlocked: false },
     };

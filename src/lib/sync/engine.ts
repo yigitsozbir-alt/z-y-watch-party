@@ -55,6 +55,36 @@ export interface PlaybackState {
   by: string;
   /** tab id of the author, used to drop our own echoes */
   device: string;
+  /** ?debug=1&sync=v2 only (absent otherwise, never in the database): how the phone whose play this is started (R5) */
+  start?: StartNote;
+}
+
+/**
+ * ?debug=1&sync=v2 (R5): what the phone that pressed Play tells the other one about its own
+ * start, so that both make the same one. It travels with the play, and once more when the
+ * sender's player has really started (`began`), which the other phone sends back: from then on
+ * both go by that start. Other versions ignore it.
+ */
+export interface StartNote {
+  /** the sender's SYNC_V2.version: a note of another revision is not used */
+  ver: number;
+  /** its kind of start; null: its player was already playing (YouTube's own controls; our Play before a pause had shown) */
+  kind: StartKind | null;
+  /** how long after its playVideo it expects to play (ms): the room's timeline starts then */
+  lead: number;
+  /** it has measured that itself; false: it has not started this way yet, so `lead` is only the prior */
+  learned: boolean;
+  /**
+   * when its player was at `pos`, by where it is once it plays steadily (server-synchronised epoch
+   * ms); left out until measured. A start more than the drift limit late is measured after its own
+   * drift correction, which has put it close to the plan by then
+   */
+  began?: number;
+  /**
+   * the other phone, sending the play back, goes by `began` too. One in the default mode or of
+   * another version sends back whatever it holds as well, but stays on `at`.
+   */
+  heard?: boolean;
 }
 
 export interface EngineSnapshot {
@@ -76,6 +106,8 @@ export interface EngineOptions {
   mono?: () => number;
   newId: () => string;
   publish: (s: PlaybackState) => void;
+  /** ?debug=1&sync=v2 only (R5): send the play we hold again, with its measured start; nothing is saved */
+  announce?: (s: PlaybackState) => void;
   onChange?: (snap: EngineSnapshot) => void;
   /** true while the page is in the background */
   hidden?: () => boolean;
@@ -110,8 +142,12 @@ export interface EngineDebugInfo {
   v2?: SyncV2Info;
 }
 
-/** ?debug=1&sync=v2: the three kinds of start whose latencies are learned apart (H3). */
-export type StartKind = "cold" | "resume" | "resumeSeek";
+/**
+ * ?debug=1&sync=v2: the kinds of start whose latencies are learned apart (H3). `afterSeek`
+ * (R1): a start without a seek of its own that came soon after a real seek on this player
+ * and was slower than a resume (the player was still loading the new position).
+ */
+export type StartKind = "cold" | "resume" | "resumeSeek" | "afterSeek";
 
 /** A start latency per kind (s). */
 export type StartLeads = Record<StartKind, number>;
@@ -133,6 +169,76 @@ export interface StartDecision extends StartPlan {
   lead: number;
 }
 
+/**
+ * R1: what moved a paused player. app: our own seek (slider, ±10 s); youtube: YouTube's own
+ * controls; room: the other phone's seek, applied to this player.
+ */
+export type SeekType = "app" | "youtube" | "room";
+
+/** R1: the last real seek on this phone's player, as the panel and the start records show it. */
+export interface SeekInfo {
+  type: SeekType;
+  /** the seat that made it */
+  by: string;
+  /**
+   * ms from the seek to the moment this was read (in a start record: to playVideo). A YouTube
+   * scrub counts from when the engine saw it: up to 250 ms after it happened.
+   */
+  sinceMs: number;
+  /** how far it moved this player (s) */
+  dist: number;
+}
+
+/** Why a timed start ended: it showed PLAYING, or something else came first (then it teaches nothing). */
+export type StartEnd = "playing" | "own" | "pause" | "seek" | "retry" | "tap" | "load" | "detach" | "restart";
+
+/** R3 (?debug=1&sync=v2): one start this phone made, and what it learned from it. */
+export interface StartRecord {
+  /** when playVideo was given: server-synchronised epoch ms */
+  at: number;
+  /** own: our Play button; remote: the room's play applied to this player */
+  by: "own" | "remote";
+  /** the room state it started */
+  eventId: string | null;
+  /** its class, as it was planned */
+  kind: StartKind;
+  /** where the start itself sent the player before playVideo (s); null: no seek of its own */
+  seekTo: number | null;
+  /** the last real seek on this player before the start; null: none since it last played */
+  seek: SeekInfo | null;
+  /** the learned window then (ms): a start this soon after a seek was expected to be slow */
+  windowMs: number;
+  /** the start latency it assumed (s) */
+  lead: number;
+  /** the resume latency then (s): after a seek, a start more than the threshold slower than this was slow */
+  resume: number;
+  /** playVideo -> PLAYING (ms); null until it shows PLAYING */
+  ms: number | null;
+  /** after a seek (R5: or while one of the engine's own still loaded): whether it was slow; null when there was no seek to compare it for */
+  slow: boolean | null;
+  /** the learning pool its sample went to; null: none (pending, ended before PLAYING, implausible) */
+  pool: StartKind | null;
+  /** null while pending */
+  end: StartEnd | null;
+  /** R5, remote: the sender's start as its note gave it (lead in ms); null: our own play, or no usable note came */
+  sender: Pick<StartNote, "kind" | "lead" | "learned"> | null;
+  /** R5: how much later than planned the sender's player (own: this one) was when it was measured (ms, see StartNote.began); null: not measured */
+  late: number | null;
+  /**
+   * R5: this player minus the start both phones go by, compared once both play (s; own: once the
+   * other phone goes by it too; our own play started here once more: minus the timeline it is on
+   * then, which is the plan until that); null: not compared
+   */
+  off: number | null;
+  /** R5: whether that moved this player (a single seek); null: not compared */
+  aligned: boolean | null;
+  /** R5: how long that seek stopped this player (ms), and how far off it was after it (s); null: not moved, or not measured */
+  stop: number | null;
+  left: number | null;
+  /** R5, own: whether the other phone has said that it goes by our measured start, so both do; null: not measured */
+  agreed: boolean | null;
+}
+
 export interface SyncV2Info {
   /** prototype revision (SYNC_V2.version): the two phones' panels compare it */
   version: number;
@@ -143,6 +249,20 @@ export interface SyncV2Info {
   /** samples behind each latency (newest SYNC_V2.samples) */
   samples: Record<StartKind, number>;
   last: StartDecision | null;
+  /**
+   * R1: the learned window (ms; 0: no start is expected to be slow after a seek) and the
+   * starts after a seek it was learned from (newest SYNC_V2.samples), oldest first
+   */
+  window: { ms: number; obs: { gapMs: number; slow: boolean }[] };
+  /** R1: the last real seek on this player, until the player plays */
+  seek: SeekInfo | null;
+  /** R3: this phone's newest starts, oldest first */
+  starts: StartRecord[];
+  /** R5: the newest of them is the start this phone is in; false: that one has no record (the tick or a video load made it, ...), or the room is paused */
+  current: boolean;
+  /** R5: how often this phone moved its player to the sender's measured start, and how far ahead such a seek aims now (s) */
+  aligns: number;
+  alignLead: number;
 }
 
 /** What a state change did, for the ?debug=1 measurements. */
@@ -245,19 +365,45 @@ export const LATENCY = {
  *    plain resume needs no seek on this phone.
  *  - H2: the other phone seeks only when its player would start more than
  *    `startThreshold` away from the room's timeline.
+ *  - R1: each phone remembers the last real seek on its player (ours, YouTube's controls',
+ *    the other phone's). A start after it that is more than `startThreshold` slower than a
+ *    resume teaches `afterSeek`, any other teaches `resume`; how soon after a seek a start is
+ *    still slow is learned from those same starts (SeekWindow), not set by hand.
  */
 export const SYNC_V2 = {
-  /** prototype revision: the two phones' panels compare it */
-  version: 1,
-  /** H2: a predicted start error up to this is left alone (s) */
+  /** prototype revision: the two phones' panels compare it (2: R1-R3, the start after a seek; 3: R5, one start) */
+  version: 3,
+  /** H2: a predicted start error up to this is left alone (s); R1: a start this much slower than a resume was slow */
   startThreshold: 0.3,
-  /** H3: start latencies (s) until a kind has its own samples (from the iPhone measurements) */
-  prior: { cold: 0.8, resume: 0.25, resumeSeek: 0.75 },
-  /** H3: the median of the newest this many samples of a kind (one outlier cannot move it far) */
+  /**
+   * H3: start latencies (s) until a kind has its own samples (from the iPhone measurements;
+   * afterSeek: 903 ms, measured after a seek; this phone's own learning never plans it before it
+   * has a sample, a sender that has learned it may ask for it: R5)
+   */
+  prior: { cold: 0.8, resume: 0.25, resumeSeek: 0.75, afterSeek: 0.9 },
+  /** H3: the median of the newest this many samples of a kind (one outlier cannot move it far); R1: as many starts after a seek */
   samples: 5,
   /** H1: the room's timeline is started at most this far ahead of our Play (s) */
   maxLead: 2.5,
 } as const;
+
+/** R5 (?debug=1&sync=v2): between two ticks the player may move this much more or less than the time that passed (s) */
+const STEADY_S = 0.1;
+
+/**
+ * R5 (?debug=1&sync=v2): how long the alignment's seek is expected to stop the player until it has
+ * made one (s). As much as the start threshold: so the first one ends within that threshold whether
+ * such a seek takes no time (the position is buffered) or up to 0.6 s. The one measured on the
+ * iPhones (1.3 s forward while playing) showed PLAYING after about 450 ms, some of which YouTube
+ * may only have reported late.
+ */
+const ALIGN_STOP_S = 0.3;
+
+/** R5 (?debug=1&sync=v2): a seek of the engine's own that has not shown by then never will (ms) */
+const SEEK_SHOWS_MS = 5000;
+
+/** R3 (?debug=1&sync=v2): how many of the newest starts the panel and the JSON keep */
+const START_RECORDS = 20;
 
 export function median(xs: readonly number[]): number | null {
   if (xs.length === 0) return null;
@@ -270,13 +416,18 @@ export function median(xs: readonly number[]): number | null {
 export class StartEstimate {
   private xs: number[] = [];
 
-  constructor(private readonly prior: number) {}
+  /** `min`: the shortest plausible sample (ms) */
+  constructor(
+    private readonly prior: number,
+    private readonly min = 20,
+  ) {}
 
-  /** one measured start (ms); implausible samples are ignored, as in P3/P4 */
-  add(ms: number): void {
-    if (!(ms > 20 && ms < 2500)) return;
+  /** one measured start (ms); implausible samples are ignored, as in P3/P4. True: it was taken. */
+  add(ms: number): boolean {
+    if (!(ms > this.min && ms < 2500)) return false;
     this.xs.push(ms / 1000);
     if (this.xs.length > SYNC_V2.samples) this.xs.shift();
+    return true;
   }
 
   get count(): number {
@@ -290,12 +441,57 @@ export class StartEstimate {
 }
 
 /**
+ * R1 (?debug=1&sync=v2): how soon after a real seek a start is still slow, learned from
+ * the starts that followed a seek: each is the time from the seek to its playVideo, and
+ * whether it was slow. The window is the boundary that sorts the newest of them best (a
+ * start sooner than it was slow, a later one was not): 0, a point halfway between two
+ * neighbouring times, or just past the latest one. Ties go to the smaller window, so
+ * contradicting starts shrink it, down to 0: then every start counts as a resume, as before R1.
+ */
+export class SeekWindow {
+  private xs: { gapMs: number; slow: boolean }[] = [];
+
+  /** a start `gapMs` after a seek, and whether it was slow */
+  observe(gapMs: number, slow: boolean): void {
+    if (!(gapMs >= 0 && gapMs < Number.POSITIVE_INFINITY)) return;
+    this.xs.push({ gapMs, slow });
+    if (this.xs.length > SYNC_V2.samples) this.xs.shift();
+  }
+
+  /** the starts it was learned from, oldest first */
+  get observations(): { gapMs: number; slow: boolean }[] {
+    return this.xs.map((x) => ({ ...x }));
+  }
+
+  /** ms: a start sooner than this after a seek is expected to be slow; 0 until one was */
+  value(): number {
+    const gaps = [...new Set(this.xs.map((x) => x.gapMs))].sort((a, b) => a - b);
+    if (gaps.length === 0) return 0;
+    const candidates = [0];
+    for (let i = 1; i < gaps.length; i++) candidates.push((gaps[i - 1] + gaps[i]) / 2);
+    candidates.push(gaps[gaps.length - 1] + 1);
+    let best = 0;
+    let fewest = Number.POSITIVE_INFINITY;
+    for (const w of candidates) {
+      const wrong = this.xs.filter((x) => x.gapMs < w !== x.slow).length;
+      if (wrong < fewest) {
+        best = w;
+        fewest = wrong;
+      }
+    }
+    return best;
+  }
+}
+
+/**
  * H2 (?debug=1&sync=v2): how to start a player that is not moving for a playing room.
  * A paused player is expected to show PLAYING `lead.resume` s after playVideo, at the time
  * it shows now. It is just started when that lands within `threshold` of the room's
  * timeline; otherwise it is first sent to where the room will be after a resume with a
  * seek (`lead.resumeSeek`). Any other player (cued, ended, unstarted) is always placed,
  * `lead.cold` ahead. Positions are clamped like the engine's target (0.25 s before the end).
+ * R1: soon after a real seek the player is expected to start as `afterSeek` instead
+ * (`resumeKind`), and the prediction uses that latency.
  */
 export function planStart(a: {
   st: number;
@@ -308,21 +504,46 @@ export function planStart(a: {
   duration: number;
   lead: StartLeads;
   threshold: number;
+  /** R1: what a start without a seek is expected to be on this player now; left out: a resume */
+  resumeKind?: "resume" | "afterSeek";
 }): StartPlan {
   const room = (leadS: number) => {
     const x = expectedPosition(a.s, a.now + leadS * 1000);
     return a.duration > 0 ? Math.min(x, Math.max(0, a.duration - 0.25)) : x;
   };
   if (a.st === PS.PAUSED) {
-    const miss = a.t - room(a.lead.resume);
+    const as = a.resumeKind ?? "resume";
+    const miss = a.t - room(a.lead[as]);
     // 1e-9: a miss of exactly the threshold, computed in floating point, is still within it
-    if (Math.abs(miss) <= a.threshold + 1e-9) return { kind: "resume", seekTo: null, miss };
+    if (Math.abs(miss) <= a.threshold + 1e-9) return { kind: as, seekTo: null, miss };
     return { kind: "resumeSeek", seekTo: room(a.lead.resumeSeek), miss };
   }
   return { kind: "cold", seekTo: room(a.lead.cold), miss: null };
 }
 
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+const START_KINDS = new Set<unknown>(["cold", "resume", "resumeSeek", "afterSeek"] satisfies StartKind[]);
+
+/**
+ * R5 (?debug=1&sync=v2): the start note of a received play, checked; undefined: none, one of
+ * another revision, or not usable (the play itself still counts, as without a note). `at` is
+ * the play's, as this phone holds it: a measured start further from it than the drift limit
+ * is left out, because the sender never sends one (its own drift correction comes first).
+ */
+function startNote(s: PlaybackState, at: number): StartNote | undefined {
+  const n: unknown = s.start;
+  if (!s.playing || !n || typeof n !== "object") return undefined;
+  const { ver, kind, lead, learned, began } = n as Record<string, unknown>;
+  if (ver !== SYNC_V2.version || !(kind === null || START_KINDS.has(kind))) return undefined;
+  if (typeof lead !== "number" || !(lead >= 0 && lead <= SYNC_V2.maxLead * 1000)) return undefined;
+  const note: StartNote = { ver, kind: kind as StartKind | null, lead, learned: learned === true };
+  if (typeof began === "number" && Math.abs(began - at) <= TUNING.driftMax * 1000 + 1) {
+    note.began = began;
+    note.heard = true; // this phone goes by it from now on
+  }
+  return note;
+}
 
 export function isPlaybackState(v: unknown): v is PlaybackState {
   if (!v || typeof v !== "object") return false;
@@ -393,11 +614,43 @@ export class SyncEngine {
     cold: new StartEstimate(SYNC_V2.prior.cold),
     resume: new StartEstimate(SYNC_V2.prior.resume),
     resumeSeek: new StartEstimate(SYNC_V2.prior.resumeSeek),
+    afterSeek: new StartEstimate(SYNC_V2.prior.afterSeek),
   };
-  /** H3: the start being timed until the player shows PLAYING (mono ms); always null outside v2 */
-  private startIssued: { kind: StartKind; mono: number } | null = null;
+  /**
+   * H3: the start being timed until the player shows PLAYING (mono ms) and its record; always null
+   * outside v2. R5: `waits`: a seek of the engine's own still loaded under it
+   */
+  private startIssued: { kind: StartKind; mono: number; rec: StartRecord; waits: boolean } | null = null;
   /** the last start this phone made in v2, for the panel */
   private lastStart: StartDecision | null = null;
+  /** R1 (v2): how soon after a seek a start is still slow, learned */
+  private readonly seekWindow = new SeekWindow();
+  /** R1 (v2): the last real seek on this player while the room was paused (mono ms); cleared once it plays */
+  private lastSeek: { type: SeekType; by: string; mono: number; dist: number } | null = null;
+  /** R3 (v2): the newest starts, oldest first */
+  private readonly starts: StartRecord[] = [];
+  /** R5 (v2): our own play, whose start is still to be measured: not any more once the page was hidden */
+  private unmeasured = false;
+  /** R5 (v2): our own play: the other phone goes by its measured start too, so this one may */
+  private agreed = false;
+  /** R5 (v2): this start of the state held was compared with the sender's (once per start), or is the sender's */
+  private compared = false;
+  /** R5 (v2): the record of that start; null: it has none (the tick or a video load made it, or the player already played) */
+  private rec: StartRecord | null = null;
+  private aligns = 0;
+  /**
+   * R5 (v2): how long that one seek stops this player, learned from those seeks alone (a skip
+   * may load for a second where this one stays nearby)
+   */
+  private readonly alignStop = new StartEstimate(ALIGN_STOP_S, -100);
+  /** R5 (v2): such a seek being timed until the player moves again: where to, and when (mono ms) */
+  private aligning: { to: number; mono: number } | null = null;
+  /**
+   * R5 (v2): the engine's own last seek: where to, when (mono ms), the time the player showed then
+   * (null once it plays), where earlier ones went that had not shown yet (they may show first),
+   * and whether it was playing (then it plays on, from any of these places)
+   */
+  private sent: { to: number; from: number | null; via: number[]; mono: number; moving: boolean } | null = null;
 
   constructor(private readonly o: EngineOptions) {
     this.v2 = o.syncV2 === true;
@@ -429,7 +682,90 @@ export class SyncEngine {
 
   /** H3 (v2): the start latencies to plan with (s) */
   private leads(): StartLeads {
-    return { cold: this.est.cold.value(), resume: this.est.resume.value(), resumeSeek: this.est.resumeSeek.value() };
+    return {
+      cold: this.est.cold.value(),
+      resume: this.est.resume.value(),
+      resumeSeek: this.est.resumeSeek.value(),
+      afterSeek: this.est.afterSeek.value(),
+    };
+  }
+
+  /** R1 (v2 only): a real seek moved this paused player */
+  private noteSeek(type: SeekType, by: string, dist: number): void {
+    if (this.v2) this.lastSeek = { type, by, mono: this.mono(), dist };
+  }
+
+  /** R1 (v2): what a start without a seek of its own is expected to be now: slow while within the learned window of a seek */
+  private resumeKind(): "resume" | "afterSeek" {
+    const k = this.lastSeek;
+    return k && this.mono() - k.mono < this.seekWindow.value() ? "afterSeek" : "resume";
+  }
+
+  /** H3/R3 (v2): time this start until PLAYING, and record it */
+  private beginStart(by: "own" | "remote", kind: StartKind, seekTo: number | null, lead: number, sender: StartRecord["sender"] = null): void {
+    this.endStart("restart");
+    const mono = this.mono();
+    const k = this.lastSeek;
+    const rec: StartRecord = {
+      at: this.o.now(),
+      by,
+      eventId: this.shared?.eventId ?? null,
+      kind,
+      seekTo,
+      seek: k ? { type: k.type, by: k.by, sinceMs: mono - k.mono, dist: k.dist } : null,
+      windowMs: this.seekWindow.value(),
+      lead,
+      resume: this.est.resume.value(),
+      ms: null,
+      slow: null,
+      pool: null,
+      end: null,
+      sender,
+      late: null,
+      off: null,
+      aligned: null,
+      stop: null,
+      left: null,
+      agreed: null,
+    };
+    this.compared = false;
+    this.rec = rec;
+    this.starts.push(rec);
+    if (this.starts.length > START_RECORDS) this.starts.shift();
+    const waits = this.player !== null && this.loading(this.player);
+    this.startIssued = { kind, mono, rec, waits };
+  }
+
+  /** v2: the start being timed ended before PLAYING, so it teaches nothing (a no-op outside v2) */
+  private endStart(end: StartEnd): void {
+    const s = this.startIssued;
+    if (!s) return;
+    s.rec.end = end;
+    this.startIssued = null;
+  }
+
+  /**
+   * H3 + R1 (v2): the start showed PLAYING after `ms`. Its kind learns from it, except a start
+   * without a seek of its own after a real seek: more than the threshold slower than a
+   * resume, it teaches afterSeek, otherwise resume, and the window learns from it.
+   * R5: a seek of the engine's own may load under such a start as well (the tick gave seek and
+   * play as the page came back, and the page starts it once more; a small alignment while
+   * paused): a slow one then teaches the start with a seek, not the resume.
+   */
+  private learnStart(s: { kind: StartKind; rec: StartRecord; waits: boolean }, ms: number): void {
+    const rec = s.rec;
+    rec.ms = ms;
+    rec.end = "playing";
+    const afterSeek = (s.kind === "resume" || s.kind === "afterSeek") && (rec.seek !== null || s.waits);
+    const slow = afterSeek ? ms / 1000 - rec.resume > SYNC_V2.startThreshold + 1e-9 : null;
+    // R5: afterSeek taken from the sender while nothing had moved this player: it made a plain resume
+    const own = s.kind === "afterSeek" ? "resume" : s.kind;
+    const pool: StartKind = slow === null ? own : !slow ? "resume" : rec.seek ? "afterSeek" : "resumeSeek";
+    rec.slow = slow;
+    // an implausible time teaches nothing, the window included (so what was learned here never plans afterSeek without a sample)
+    if (!this.est[pool].add(ms)) return;
+    rec.pool = pool;
+    if (slow !== null && rec.seek) this.seekWindow.observe(rec.seek.sinceMs, slow);
   }
 
   private driftLimits(): { max: number; strikes: number } {
@@ -448,11 +784,183 @@ export class SyncEngine {
 
   /** seek a PLAYING player so that it resumes on the timeline after its rebuffer */
   private seekPlaying(p: PlayerAdapter, target: number): void {
-    this.startIssued = null; // v2: a start that needs this rebuffer too is not timed
+    this.endStart("seek"); // v2: a start that needs this rebuffer too is not timed
     if (LATENCY.seekLead) {
       p.seek(target + this.seekLead);
       this.seekIssuedAt = this.mono();
     } else p.seek(target);
+  }
+
+  /** R5 (v2 only): the same player, noting where the engine itself sends it */
+  private noted(p: PlayerAdapter): PlayerAdapter {
+    return {
+      ready: () => p.ready(),
+      loadVideo: (id, start, autoplay) => {
+        this.sent = this.aligning = null;
+        p.loadVideo(id, start, autoplay);
+      },
+      play: () => p.play(),
+      pause: () => p.pause(),
+      seek: (t) => {
+        const from = p.currentTime();
+        const mono = this.mono();
+        const k = this.sent; // it may show later than this one is given
+        this.sent = { to: t, from, via: k ? [...k.via, k.to] : [], mono, moving: p.state() === PS.PLAYING };
+        this.aligning = null; // one more seek: how long an alignment takes cannot be told any more
+        // what showed before this seek (an earlier one of ours, say) is no scrub any more
+        if (this.last) this.last = { t: from, m: mono, st: p.state() };
+        p.seek(t);
+      },
+      currentTime: () => p.currentTime(),
+      duration: () => p.duration(),
+      state: () => p.state(),
+      videoId: () => p.videoId(),
+    };
+  }
+
+  /**
+   * R5 (v2): a seek of the engine's own is still loading (`t`: the time the player shows). YouTube
+   * reports one on a paused or buffering player only once the new position has loaded.
+   */
+  private loading(p: PlayerAdapter, t = p.currentTime()): boolean {
+    if (!this.unseen(t)) return false;
+    const st = p.state();
+    return st === PS.PAUSED || st === PS.BUFFERING;
+  }
+
+  /**
+   * R5 (v2): where the player stands: until such a seek has loaded, where it was sent, so a play
+   * in that moment starts from there on both phones, and the next +10 s counts from there.
+   */
+  private standing(p: PlayerAdapter, t = p.currentTime()): number {
+    return this.loading(p, t) ? this.sent!.to : t;
+  }
+
+  /**
+   * R5 (v2): the engine's own last seek does not show yet: the time is still nearer to where the
+   * player was (a report from just before the seek may differ a little, the PAUSED of a pause
+   * given with it too), or to where a seek before it went. A player that was playing has moved on
+   * since, and YouTube may report nothing at all when it had the new position buffered. After 5 s
+   * YouTube has ignored it.
+   */
+  private unseen(t: number): boolean {
+    const k = this.sent;
+    if (!k || k.from === null) return false;
+    const ms = this.mono() - k.mono;
+    const on = k.moving ? ms / 1000 : 0;
+    const off = (x: number) => Math.max(x - t, t - x - on, 0);
+    return ms < SEEK_SHOWS_MS && Math.min(...[k.from, ...k.via].map(off)) < off(k.to);
+  }
+
+  /**
+   * R5 (v2), every tick: whether the player now shows where the engine's own last seek went (it
+   * may show it late, after a slow load even seconds later, and a start's seek may aim more than
+   * `seekAway` ahead of the room): then this jump is not the user's. Only a player that has played
+   * since can be further on. Only once per seek, so every later scrub counts; where an earlier one
+   * went may show first (+10 s tapped twice).
+   */
+  private landed(t: number, m: number): boolean {
+    const k = this.sent;
+    if (!k) return false;
+    if (this.unseen(t)) {
+      const i = k.via.findIndex((x) => Math.abs(t - x) < TUNING.jump);
+      if (i < 0) return false;
+      this.sent = { ...k, from: t, via: k.via.slice(i + 1) };
+      return true;
+    }
+    const on = k.from === null ? (m - k.mono) / 1000 : 0;
+    const there = t > k.to - TUNING.jump && t < k.to + on + TUNING.jump;
+    if (there) this.sent = null;
+    return there;
+  }
+
+  /**
+   * R5 (v2): the play we hold came again, from the other phone. With a measured start that this
+   * phone did not have: it goes by it from now on, and says so by sending it back. Our own play
+   * with the start we measured: once the other phone says that it goes by it, this one may as
+   * well. Without the start this phone has, or from the sender without a word that ours came
+   * back: one of the two never got there (someone was offline), so it is sent again. The default
+   * mode and other versions never say so (they may send it back as they hold it, when we
+   * reconnect): against them this phone stays on `at`, as before R5.
+   * What is sent here has the measured start, and what a phone that goes by it sends says so as
+   * well: nothing answers that, so two phones never keep a message going.
+   */
+  private hearStart(s: PlaybackState, source: string): void {
+    const held = this.shared;
+    if (!held || held.eventId !== s.eventId || source === "db") return;
+    const own = held.device === this.o.device;
+    const known = held.start?.began;
+    const note = startNote(s, held.at);
+    const agrees = s.start?.heard === true;
+    if (known === undefined) {
+      if (own || note?.began === undefined) return;
+      this.shared = { ...held, start: note };
+      this.o.announce?.(this.shared);
+    } else if (s.start?.began === undefined || (!own && !agrees)) {
+      this.o.announce?.(held);
+    } else if (own && agrees && note?.began === known && !this.agreed) {
+      this.agreed = true;
+      this.compared = false; // our timeline moves now, and our player may have been put on the plan since (it stalled, the page was away)
+      this.told(held, { agreed: true });
+    }
+  }
+
+  /** R5 (v2): what became of our own Play, in its record; a later start of it here has one of its own, a play on YouTube's controls none */
+  private told(s: PlaybackState, what: Partial<StartRecord>): void {
+    const rec = this.starts.find((r) => r.by === "own" && r.eventId === s.eventId);
+    if (rec) Object.assign(rec, what);
+  }
+
+  /**
+   * R5 (v2): one start for both phones. Called while the player plays steadily, once its own
+   * start has settled. The phone whose play it is measures when its player really began and
+   * tells the other one; that phone compares its own start with it, once, and seeks only if it
+   * is more than the start threshold off. A later start of the same play (the page came back)
+   * is compared on either phone, and measured on neither. True: it moved this player.
+   */
+  private shareStart(p: PlayerAdapter, s: PlaybackState, t: number): boolean {
+    const n = s.start;
+    if (!n) return false;
+    if (n.began === undefined) {
+      if (!this.unmeasured) return false;
+      const began = this.o.now() - (t - s.pos) * 1000;
+      // further off than that, our own drift correction comes first
+      if (Math.abs(began - s.at) > this.driftLimits().max * 1000) return false;
+      this.unmeasured = false;
+      this.shared = { ...s, start: { ...n, began } };
+      this.compared = true;
+      this.told(s, { late: began - s.at, agreed: false });
+      this.o.announce?.(this.shared);
+      return false;
+    }
+    if (this.compared) return false;
+    this.compared = true;
+    const target = this.target(s);
+    const off = t - target;
+    const aligned = Math.abs(off) > SYNC_V2.startThreshold + 1e-9;
+    if (this.rec) Object.assign(this.rec, { late: n.began - s.at, off, aligned });
+    if (!aligned) return false;
+    this.driftCount = 0;
+    this.aligns++;
+    this.endStart("seek");
+    const to = target + this.alignStop.value();
+    p.seek(to);
+    this.aligning = { to, mono: this.mono() };
+    this.suppress();
+    return true;
+  }
+
+  /**
+   * R5 (v2): the player moves steadily again after an alignment's seek: learn how long that seek
+   * stopped it, from where it is now (YouTube may report PLAYING some time after it moves again).
+   */
+  private alignDone(s: PlaybackState, t: number, m: number): void {
+    const k = this.aligning;
+    if (!k) return;
+    this.aligning = null;
+    const stop = m - k.mono - (t - k.to) * 1000;
+    this.alignStop.add(stop);
+    if (this.rec) Object.assign(this.rec, { stop, left: t - this.target(s) });
   }
 
   /** ?debug=1: where the room's timeline is now (s), if there is a room state */
@@ -554,12 +1062,24 @@ export class SyncEngine {
   }
 
   private v2Info(): SyncV2Info {
+    const k = this.lastSeek;
     return {
       version: SYNC_V2.version,
       threshold: SYNC_V2.startThreshold,
       leads: this.leads(),
-      samples: { cold: this.est.cold.count, resume: this.est.resume.count, resumeSeek: this.est.resumeSeek.count },
+      samples: {
+        cold: this.est.cold.count,
+        resume: this.est.resume.count,
+        resumeSeek: this.est.resumeSeek.count,
+        afterSeek: this.est.afterSeek.count,
+      },
       last: this.lastStart ? { ...this.lastStart } : null,
+      window: { ms: this.seekWindow.value(), obs: this.seekWindow.observations },
+      seek: k ? { type: k.type, by: k.by, sinceMs: this.mono() - k.mono, dist: k.dist } : null,
+      starts: this.starts.map((r) => ({ ...r, seek: r.seek ? { ...r.seek } : null, sender: r.sender ? { ...r.sender } : null })),
+      current: this.rec !== null,
+      aligns: this.aligns,
+      alignLead: this.alignStop.value(),
     };
   }
 
@@ -584,8 +1104,18 @@ export class SyncEngine {
     return { t: this.shared ? this.target(this.shared) : 0, d };
   }
 
+  /**
+   * R5 (v2): the play on the timeline it really has, once the sender has measured its start;
+   * for our own play once the other phone goes by it as well, so the two never go by different
+   * ones for long. `at` itself never changes: it orders the states, on both phones alike.
+   */
+  private timeline(s: PlaybackState): PlaybackState {
+    const began = this.v2 && (this.agreed || s.device !== this.o.device) ? s.start?.began : undefined;
+    return began === undefined ? s : { ...s, at: began };
+  }
+
   private target(s: PlaybackState): number {
-    const t = expectedPosition(s, this.o.now());
+    const t = expectedPosition(this.timeline(s), this.o.now());
     const d = this.player?.duration() ?? 0;
     return d > 0 ? Math.min(t, Math.max(0, d - 0.25)) : t;
   }
@@ -605,7 +1135,7 @@ export class SyncEngine {
   /** Position to use for a local action (cued players may not report time yet). */
   private actionPosition(): number {
     const p = this.player;
-    if (p && p.ready() && this.isActive(p.state())) return Math.max(0, p.currentTime());
+    if (p && p.ready() && this.isActive(p.state())) return Math.max(0, this.standing(p));
     return this.shared ? this.target(this.shared) : 0;
   }
 
@@ -618,9 +1148,12 @@ export class SyncEngine {
 
   // ------------------------------------------------------------- lifecycle
   attach(player: PlayerAdapter): void {
-    this.player = this.o.trace ? this.traced(player) : player;
+    const own = this.v2 ? this.noted(player) : player;
+    this.player = this.o.trace ? this.traced(own) : own;
+    this.sent = this.aligning = null;
     this.last = null;
     this.playAttempts = 0;
+    this.lastSeek = null; // v2: seeks are remembered per player
     this.applyToPlayer();
     this.emit();
   }
@@ -628,7 +1161,8 @@ export class SyncEngine {
   detach(): void {
     this.player = null;
     this.last = null;
-    this.startIssued = null;
+    this.endStart("detach");
+    this.lastSeek = null;
     this.traceCmdFor = null;
     this.traceWait = null;
     this.emit();
@@ -646,6 +1180,7 @@ export class SyncEngine {
   /** The page went to the background: a pause caused by that is not the user's intent. */
   onHidden(): void {
     this.pauseCandidateAt = 0;
+    this.unmeasured = false; // R5 (v2): the start after the return is another one
     this.last = null;
   }
 
@@ -657,15 +1192,30 @@ export class SyncEngine {
   applyRemote(input: unknown, source: "broadcast" | "db" | "peer" = "broadcast"): boolean {
     if (!isPlaybackState(input)) return false;
     const s = input;
-    if (this.seen.has(s.eventId)) return false;
+    if (this.seen.has(s.eventId)) {
+      if (this.v2) this.hearStart(s, source);
+      return false;
+    }
     this.remember(s.eventId);
-    if (source === "broadcast" && s.device === this.o.device) return false;
+    // R5 (v2): the other phone may send our own play back before the database answers a reloaded
+    // page: it is taken like the database copy, as a state of nobody's
+    const own = s.device === this.o.device;
+    if (!this.v2 && source === "broadcast" && own) return false;
     if (!isNewer(s, this.shared)) return false;
     const now = this.o.now();
     // A wrong device clock must never make a state "live in the future".
     const at = s.at > now + 3000 ? now : s.at;
     const prev = this.shared;
     this.shared = { ...s, at };
+    if (this.v2) {
+      if (own) this.shared.device = "";
+      const note = startNote(s, at);
+      if (note) this.shared.start = note;
+      else delete this.shared.start;
+      this.unmeasured = this.agreed = this.compared = false;
+      this.rec = null;
+      if (note?.began !== undefined) this.o.announce?.(this.shared);
+    }
     this.pauseCandidateAt = 0;
     this.playCandidateAt = 0;
     const kind = this.o.trace ? traceKind(prev, s) : null;
@@ -673,7 +1223,8 @@ export class SyncEngine {
       this.o.trace!({ type: "received", eventId: s.eventId, kind, source, from: s.device, at: s.at, recvNow: now, recvMono: this.mono() });
       this.traceCmdFor = s.eventId;
     }
-    this.applyToPlayer();
+    // R1 (v2): the other phone moved the paused room (a paused state after a paused one, same video)
+    this.applyToPlayer(this.v2 && !!prev && prev.videoId === s.videoId && !prev.playing && !s.playing);
     if (kind) {
       this.traceCmdFor = null;
       this.expectEffect(s.eventId, s, kind);
@@ -684,12 +1235,14 @@ export class SyncEngine {
 
   /**
    * `input`: where the action came from and when (?debug=1); our own buttons by default.
-   * `startIn` (v2 only, H1): the room's timeline starts this many seconds from now.
+   * `startIn` (v2 only, H1): the room's timeline starts this many seconds from now;
+   * `start` (v2 only, R5): what the other phone is told about it.
    */
   private commit(
     patch: Partial<Pick<PlaybackState, "videoId" | "playing" | "pos">>,
     input?: { origin: "youtube"; mono: number },
     startIn = 0,
+    start?: StartNote,
   ): PlaybackState {
     const prev = this.shared;
     const s: PlaybackState = {
@@ -701,12 +1254,20 @@ export class SyncEngine {
       eventId: this.o.newId(),
       by: this.o.slot,
       device: this.o.device,
+      ...(start ? { start } : {}),
     };
     this.remember(s.eventId);
+    // R5 (v2): an action of the user's, a scrub too, is over whatever the last seek left open; only our own Play or Pause
+    // while that seek still loads starts from, or stops at, the place it goes to
+    if (this.sent && (input || !this.player || !this.loading(this.player))) this.sent = null;
+    this.aligning = null;
+    this.unmeasured = start !== undefined;
+    this.agreed = false;
+    this.rec = null;
     this.shared = s;
     this.pauseCandidateAt = 0;
     this.playCandidateAt = 0;
-    this.startIssued = null; // v2: a new room state ends the start being timed (a v2 play times its own after this)
+    this.endStart("own"); // v2: a new room state ends the start being timed (a v2 play times its own after this)
     this.o.publish(s);
     if (this.o.trace) {
       const m = this.mono();
@@ -735,10 +1296,11 @@ export class SyncEngine {
     if (!p || !p.ready() || !this.shared?.videoId) return;
     let pos = this.actionPosition();
     const d = p.duration();
-    if (d > 0 && pos >= d - 0.5) pos = 0; // finished: play again from the start
+    const replay = d > 0 && pos >= d - 0.5;
+    if (replay) pos = 0; // finished: play again from the start
     this.hardUntil = 0; // the user acts on a player they can see: the load is over
     if (this.v2) {
-      this.playV2(p, pos);
+      this.playV2(p, pos, replay);
       return;
     }
     this.commit({ playing: true, pos });
@@ -755,19 +1317,30 @@ export class SyncEngine {
    * H1 (v2, w = 0): our Play starts the room's timeline when this player is expected to
    * show PLAYING (the learned latency of this kind of start), so a plain resume needs no
    * seek here. A cold player (cued, ended) and a replay from the start are still placed.
+   * R2: a paused player starts where it stands (`pos` is its own time), so only a replay
+   * moves it; whether its start is a resume or comes after a seek is decided by the last
+   * real seek on it (R1), and a player that stands more than `TUNING.seekAway` from the
+   * paused room was scrubbed on YouTube's controls since the last 250 ms tick: that counts too.
    */
-  private playV2(p: PlayerAdapter, pos: number): void {
+  private playV2(p: PlayerAdapter, pos: number, replay: boolean): void {
     const st = p.state();
+    const s = this.shared!;
     const cold = st === PS.CUED || st === PS.UNSTARTED || st === PS.ENDED;
-    const moved = st === PS.PAUSED && Math.abs(p.currentTime() - pos) > 0.05;
-    const kind: StartKind | null = cold ? "cold" : st === PS.PAUSED ? (moved ? "resumeSeek" : "resume") : null;
+    const paused = st === PS.PAUSED;
+    if (paused && !replay && !s.playing && p.videoId() === s.videoId) {
+      const away = Math.abs(pos - this.target(s));
+      if (away > TUNING.seekAway) this.noteSeek("youtube", this.o.slot, away);
+    }
+    const seek = cold || (paused && replay);
+    const kind: StartKind | null = cold ? "cold" : paused ? (replay ? "resumeSeek" : this.resumeKind()) : null;
     const lead = kind ? Math.min(this.est[kind].value(), SYNC_V2.maxLead) : 0;
-    this.commit({ playing: true, pos }, undefined, lead);
+    const learned = kind !== null && this.est[kind].count > 0;
+    this.commit({ playing: true, pos }, undefined, lead, { ver: SYNC_V2.version, kind, lead: lead * 1000, learned });
     this.playAttempts = 0;
-    if (cold || moved) p.seek(pos);
+    if (seek) p.seek(pos);
     if (kind) {
-      this.startIssued = { kind, mono: this.mono() };
-      this.lastStart = { by: "own", kind, seekTo: cold || moved ? pos : null, miss: null, lead };
+      this.beginStart("own", kind, seek ? pos : null, lead);
+      this.lastStart = { by: "own", kind, seekTo: seek ? pos : null, miss: null, lead };
     }
     p.play();
     this.suppress();
@@ -799,7 +1372,10 @@ export class SyncEngine {
     const recue = !s.playing && (st === PS.CUED || st === PS.UNSTARTED);
     if (recue) p.loadVideo(s.videoId!, t, false);
     else if (s.playing && (st === PS.PLAYING || st === PS.BUFFERING)) this.seekPlaying(p, t);
-    else p.seek(t);
+    else {
+      if (this.v2 && !s.playing) this.noteSeek("app", this.o.slot, Math.abs(t - p.currentTime()));
+      p.seek(t);
+    }
     this.suppress(TUNING.suppressMs, recue);
   }
 
@@ -812,6 +1388,7 @@ export class SyncEngine {
     if (!VIDEO_ID_RE.test(videoId)) return;
     this.needsTap = false;
     this.unlockTried = false;
+    this.lastSeek = null; // v2: a new video starts with no seek behind it
     this.commit({ videoId, playing: false, pos: Math.max(0, start) });
     const p = this.player;
     if (p && p.ready()) {
@@ -832,7 +1409,7 @@ export class SyncEngine {
       p.seek(t);
       if (s.playing) p.play();
     }
-    this.startIssued = null; // v2: a start after the user's tap is not timed
+    this.endStart("tap"); // v2: a start after the user's tap is not timed
     this.playAttempts = 0;
     this.unlockTried = true;
     this.suppress(1500, reload);
@@ -866,18 +1443,22 @@ export class SyncEngine {
     if (!p || !s) return;
 
     if (st !== PS.PAUSED) this.pauseCandidateAt = 0;
+    else this.aligning = null; // R5 (v2): paused on the way: that seek is not timed any more
 
     if (st === PS.PLAYING) {
       const m0 = this.mono();
+      if (this.sent) this.sent.from = null; // R5 (v2): it plays: the time it shows is its own again
       if (this.seekIssuedAt) this.learn("seek", m0 - this.seekIssuedAt);
       if (this.playIssuedAt) this.learn("start", m0 - this.playIssuedAt);
       this.seekIssuedAt = 0;
       this.playIssuedAt = 0;
-      if (this.startIssued) {
-        // H3 (v2): each kind of start learns only from its own starts
-        this.est[this.startIssued.kind].add(m0 - this.startIssued.mono);
+      const started = this.startIssued;
+      if (started) {
+        // H3 (v2): each kind of start learns only from its own starts (R1: after a seek, by how it went)
         this.startIssued = null;
+        this.learnStart(started, m0 - started.mono);
       }
+      this.lastSeek = null; // R1 (v2): it plays: whatever a seek left to load is loaded
       this.playAttempts = 0;
       if (this.needsTap) {
         // The user tapped the video itself (or our unlock worked): rejoin the room's timeline.
@@ -911,7 +1492,8 @@ export class SyncEngine {
 
     if (st === PS.PLAYING && !s.playing) {
       // Play pressed on the YouTube controls.
-      this.commit({ playing: true, pos: p.currentTime() }, { origin: "youtube", mono: this.playCandidateAt || m });
+      const note: StartNote | undefined = this.v2 ? { ver: SYNC_V2.version, kind: null, lead: 0, learned: false } : undefined;
+      this.commit({ playing: true, pos: p.currentTime() }, { origin: "youtube", mono: this.playCandidateAt || m }, 0, note);
       return;
     }
 
@@ -1004,13 +1586,14 @@ export class SyncEngine {
     //    lands away from where the room is.
     const L = this.last;
     this.last = { t, m, st };
+    const ours = this.landed(t, m); // R5 (v2): the engine's own seek shows only now
     if (L && !this.needsTap && this.isActive(L.st) && this.isActive(st)) {
       const dt = (m - L.m) / 1000;
       if (dt > 0 && dt < 2.5) {
         const advance = t - L.t;
         const moving = L.st === PS.PLAYING || L.st === PS.BUFFERING;
         const jumped = advance > (moving ? dt : 0) + TUNING.jump || advance < -TUNING.jump;
-        if (jumped && Math.abs(t - target) > TUNING.seekAway) {
+        if (jumped && !ours && Math.abs(t - target) > TUNING.seekAway) {
           let pos = t;
           if (LATENCY.seekLead && s.playing && st === PS.BUFFERING) {
             // The scrub is still rebuffering: publish the timeline this player will
@@ -1019,6 +1602,8 @@ export class SyncEngine {
             const waited = this.bufferingSince ? (m - this.bufferingSince) / 1000 : 0;
             pos = Math.max(0, t - Math.max(0, this.seekLead - waited));
           }
+          // R1 (v2): a scrub of the paused player, seen now (it happened after L.m)
+          if (!s.playing) this.noteSeek("youtube", this.o.slot, Math.abs(advance));
           // the scrub happened after the previous sample: L.m bounds its time
           this.commit({ pos, playing: s.playing }, { origin: "youtube", mono: L.m });
           return;
@@ -1033,6 +1618,12 @@ export class SyncEngine {
     if (s.playing) {
       if (st === PS.PLAYING) {
         this.playAttempts = 0;
+        // R5 (v2): it moved in real time since the last tick, so its time can be trusted
+        const steady = L !== null && L.st === PS.PLAYING && Math.abs(t - L.t - (m - L.m) / 1000) <= STEADY_S;
+        if (this.v2 && steady) {
+          this.alignDone(s, t, m);
+          if (!atEnd && this.shareStart(p, s, t)) return;
+        }
         const drift = t - target;
         this.lastDrift = drift;
         const lim = this.driftLimits();
@@ -1055,7 +1646,10 @@ export class SyncEngine {
       } else if (!atEnd && !this.needsTap) {
         if (this.playAttempts < TUNING.playAttempts) {
           this.playAttempts++;
-          this.startIssued = null; // v2: a retried start is not timed
+          // R5 (v2): a start like any other to compare (when the page comes back, the tick is often first)
+          this.compared = false;
+          this.rec = this.startIssued?.rec ?? null;
+          this.endStart("retry"); // v2: a retried start is not timed
           if (Math.abs(t - target) > 0.5) p.seek(target);
           p.play();
           this.suppress(1500);
@@ -1080,7 +1674,8 @@ export class SyncEngine {
   }
 
   // ------------------------------------------------------------- applying
-  private applyToPlayer(): void {
+  /** `remoteSeek` (v2 only): the state is the other phone's seek in the paused room (R1). */
+  private applyToPlayer(remoteSeek = false): void {
     const p = this.player;
     const s = this.shared;
     if (!p || !p.ready() || !s || !s.videoId) return;
@@ -1088,7 +1683,10 @@ export class SyncEngine {
 
     if (p.videoId() !== s.videoId) {
       p.loadVideo(s.videoId, target, s.playing);
-      this.startIssued = null; // v2: a video load is not a timed start
+      this.endStart("load"); // v2: a video load is not a timed start
+      this.lastSeek = null;
+      this.compared = false; // R5 (v2): but one to compare
+      this.rec = null;
       this.playAttempts = s.playing ? 1 : 0;
       this.suppress(TUNING.loadSuppressMs, true);
       return;
@@ -1100,11 +1698,42 @@ export class SyncEngine {
       if (this.needsTap) return; // wait for the user's tap; keep the banner up
       const moving = st === PS.PLAYING || st === PS.BUFFERING;
       if (this.v2 && !moving) {
-        // H2 (v2): seek only when the player would start more than the threshold off
+        // H2 (v2): seek only when the player would start more than the threshold off;
+        // R1: soon after a real seek its start is predicted with the afterSeek latency
         const lead = this.leads();
-        const plan = planStart({ st, t, s, now: this.o.now(), duration: p.duration(), lead, threshold: SYNC_V2.startThreshold });
+        let as = this.resumeKind();
+        // the note is for the other phone: when our own play is started here once more, this
+        // phone goes by what it knows now
+        const n = s.device === this.o.device ? undefined : s.start;
+        if (n?.kind) {
+          const joins = n.began !== undefined; // the sender plays already
+          // R5: this phone makes the sender's start, whatever it has learned itself: a paused
+          // player is just started, and sent ahead only when the play came more than the
+          // threshold late.
+          if (!joins) {
+            as = n.kind === "afterSeek" ? "afterSeek" : "resume";
+            lead[as] = n.lead / 1000;
+          }
+          // Where the sender seeks too (a cued player, a replay), this phone's own latency aims
+          // its seek only when both have learned theirs: if either page is new, a difference
+          // between them says nothing about the phones. A phone that joins later goes by its
+          // own as soon as it has one.
+          if (this.est[n.kind].count === 0 || (!joins && !n.learned)) lead[n.kind] = n.lead / 1000;
+        }
+        const plan = planStart({
+          st,
+          // without a note (another version) everything is as before R5: that phone starts from what its player still shows
+          t: s.start ? this.standing(p, t) : t,
+          s: this.timeline(s),
+          now: this.o.now(),
+          duration: p.duration(),
+          lead,
+          threshold: SYNC_V2.startThreshold,
+          resumeKind: as,
+        });
         if (plan.seekTo !== null) p.seek(plan.seekTo);
-        this.startIssued = { kind: plan.kind, mono: this.mono() };
+        const sender = n ? { kind: n.kind, lead: n.lead, learned: n.learned } : null;
+        this.beginStart("remote", plan.kind, plan.seekTo, lead[plan.kind], sender);
         this.lastStart = { by: "remote", ...plan, lead: lead[plan.kind] };
       } else if (this.startComp() && st === PS.PAUSED) {
         const goal = target + this.startLead;
@@ -1119,16 +1748,19 @@ export class SyncEngine {
         this.playAttempts++;
       }
     } else {
-      this.startIssued = null; // v2: the start was cancelled
+      this.endStart("pause"); // v2: the start was cancelled
       if (this.needsTap) this.setNeedsTap(false);
       if (st === PS.PLAYING || st === PS.BUFFERING) p.pause();
-      if (Math.abs(t - target) > LATENCY.pausedAlign) {
+      const stands = this.standing(p, t); // R5 (v2): an own seek still loading counts
+      if (Math.abs(stands - target) > LATENCY.pausedAlign) {
         // seekTo() on a cued video starts playback, so re-cue at the position instead.
         if (st === PS.CUED || st === PS.UNSTARTED) {
           p.loadVideo(s.videoId, target, false);
           this.suppress(TUNING.suppressMs, true);
           return;
         }
+        // R1 (v2): the other phone's seek is a real seek here too; P5's own small alignments are not
+        if (remoteSeek) this.noteSeek("room", s.by, Math.abs(target - stands));
         p.seek(target);
       }
     }

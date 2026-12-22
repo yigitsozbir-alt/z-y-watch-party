@@ -14,7 +14,7 @@
  * Nothing is stored on the server; the log lives in this tab and can be copied as JSON.
  */
 
-import { PS, median, type EngineDebugInfo, type PlayerCall, type TraceEvent, type TraceKind } from "../sync/engine";
+import { PS, median, type EngineDebugInfo, type PlayerCall, type SeekInfo, type TraceEvent, type TraceKind } from "../sync/engine";
 
 /** The other phone's player, read when it answered our ping. */
 export interface PartnerPosition {
@@ -275,6 +275,10 @@ const round = (x: number) => Math.round(x * 10) / 10;
 /** seconds to the millisecond */
 const r3 = (x: number | null) => (x === null || !Number.isFinite(x) ? null : Math.round(x * 1000) / 1000);
 
+/** ?sync=v2 (R1): a seek for the JSON (sinceMs: ms before playVideo or the copy; distS: how far it moved the player) */
+const publicSeek = (k: SeekInfo | null) =>
+  k ? { type: k.type, by: k.by, sinceMs: round(k.sinceMs), distS: r3(k.dist) } : null;
+
 /** The YouTube IFrame API call behind each player command (YouTube is the only player in phase 1). */
 const CALL_NAME: Record<PlayerCall, string> = {
   load: "loadVideoById",
@@ -501,7 +505,12 @@ export class DebugLog {
             v2: {
               version: v2.version,
               thresholdMs: round(v2.threshold * 1000),
-              leadsMs: { cold: round(v2.leads.cold * 1000), resume: round(v2.leads.resume * 1000), resumeSeek: round(v2.leads.resumeSeek * 1000) },
+              leadsMs: {
+                cold: round(v2.leads.cold * 1000),
+                resume: round(v2.leads.resume * 1000),
+                resumeSeek: round(v2.leads.resumeSeek * 1000),
+                afterSeek: round(v2.leads.afterSeek * 1000),
+              },
               samples: { ...v2.samples },
               last: v2.last
                 ? {
@@ -512,6 +521,44 @@ export class DebugLog {
                     leadMs: round(v2.last.lead * 1000),
                   }
                 : null,
+              // R1: the learned window and the starts after a seek it was learned from
+              window: {
+                ms: round(v2.window.ms),
+                obs: v2.window.obs.map((o) => ({ gapMs: round(o.gapMs), slow: o.slow })),
+              },
+              lastSeek: publicSeek(v2.seek),
+              // R3: each start: its class, playVideo -> PLAYING, the seek before it and the pool it taught
+              starts: v2.starts.map((r) => ({
+                at: r.at,
+                by: r.by,
+                eventId: r.eventId,
+                kind: r.kind,
+                seekTo: r3(r.seekTo),
+                lastSeek: publicSeek(r.seek),
+                windowMs: round(r.windowMs),
+                leadMs: round(r.lead * 1000),
+                resumeMs: round(r.resume * 1000),
+                playingMs: r.ms === null ? null : round(r.ms),
+                slow: r.slow,
+                pool: r.pool,
+                end: r.end,
+                // R5: the sender's start as it was told here; how much later than planned the sender (own: this
+                // phone) was when it could be measured (+ later); how far this phone was from that start once both
+                // went by it (+ ahead), whether it was moved, how long that stopped it and how far off it was then;
+                // own: whether the other phone has said that it goes by it
+                sender: r.sender ? { kind: r.sender.kind, leadMs: round(r.sender.lead), learned: r.sender.learned } : null,
+                lateMs: r.late === null ? null : round(r.late),
+                offMs: r.off === null ? null : round(r.off * 1000),
+                aligned: r.aligned,
+                stopMs: r.stop === null ? null : round(r.stop),
+                leftMs: r.left === null ? null : round(r.left * 1000),
+                agreed: r.agreed,
+              })),
+              // R5: whether the newest of them is the start this phone is in now (one made by the tick has no record);
+              // how often this phone was moved to the measured start, and how far ahead that aims now
+              current: v2.current,
+              aligns: v2.aligns,
+              alignLeadMs: round(v2.alignLead * 1000),
             },
           }
         : {}),

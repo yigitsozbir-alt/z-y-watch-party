@@ -11,7 +11,16 @@ import {
   type SyncIdentity,
   type SyncMismatch,
 } from "@/lib/debug/measure";
-import type { EngineDebugInfo, StartDecision, StartKind, SyncV2Info } from "@/lib/sync/engine";
+import type {
+  EngineDebugInfo,
+  SeekInfo,
+  SeekType,
+  StartDecision,
+  StartEnd,
+  StartKind,
+  StartRecord,
+  SyncV2Info,
+} from "@/lib/sync/engine";
 
 const KIND: Record<DebugRow["kind"], string> = { play: "Oynat", pause: "Durdur", seek: "Konum", video: "Video" };
 
@@ -32,6 +41,12 @@ function signedMs(v: number | null): string {
   if (v === null || !Number.isFinite(v)) return "—";
   const r = Math.round(v);
   return r > 0 ? `+${r} ms` : r < 0 ? `−${-r} ms` : "0 ms";
+}
+
+/** the same difference in words, where two of them in one sentence would need opposite signs */
+function inWords(v: number, more: string, less: string, none: string): string {
+  const r = Math.round(v);
+  return r === 0 ? none : `${ms(Math.abs(r))} ${r > 0 ? more : less}`;
 }
 
 function sec(v: number | null): string {
@@ -119,7 +134,26 @@ function mismatchText(r: SyncMismatch, mine: SyncIdentity | null, partner: SyncI
   }
 }
 
-const START_KIND: Record<StartKind, string> = { cold: "soğuk başlangıç", resume: "seek'siz devam", resumeSeek: "seek'li devam" };
+const START_KIND: Record<StartKind, string> = {
+  cold: "soğuk başlangıç",
+  resume: "seek'siz devam",
+  resumeSeek: "seek'li devam",
+  afterSeek: "seek sonrası devam",
+};
+
+const SEEK_TYPE: Record<SeekType, string> = { app: "uygulama", youtube: "YouTube kontrolü", room: "karşı telefon" };
+
+const START_END: Record<StartEnd, string> = {
+  playing: "PLAYING",
+  own: "bu telefonun yeni oda durumu",
+  pause: "oda durdu",
+  seek: "oynarken seek",
+  retry: "yeniden deneme",
+  tap: "dokunma",
+  load: "yeni video",
+  detach: "oynatıcı yenilendi",
+  restart: "yeni başlatma",
+};
 
 /** What the last start did: H1 for our own Play, H2's prediction for the room's play. */
 function lastStartText(d: StartDecision, threshold: number): string {
@@ -132,15 +166,80 @@ function lastStartText(d: StartDecision, threshold: number): string {
     return `karşıdan gelen · ${START_KIND[d.kind]} · seekTo(${sec(d.seekTo)}), ${ms(d.lead * 1000)} sonrasına`;
   }
   const limit = ms(threshold * 1000);
+  // R1: soon after a seek the prediction assumed the slower start after a seek
+  const as = d.kind === "afterSeek" ? " (seek sonrası)" : "";
   return d.seekTo === null
-    ? `karşıdan gelen · seek'siz başlasa tahmini fark ${signedMs(d.miss * 1000)} ≤ ${limit} → seek yok`
+    ? `karşıdan gelen · seek'siz başlasa${as} tahmini fark ${signedMs(d.miss * 1000)} ≤ ${limit} → seek yok`
     : `karşıdan gelen · seek'siz başlasa tahmini fark ${signedMs(d.miss * 1000)} > ${limit} → seekTo(${sec(d.seekTo)})`;
+}
+
+/** R1: a seek as the panel names it */
+function seekText(k: SeekInfo): string {
+  return `${SEEK_TYPE[k.type]} (${k.by}), ${ms(k.sinceMs)} önce, ${k.dist.toFixed(1)} s`;
+}
+
+/** R3: what the newest start measured and taught */
+function startText(r: StartRecord, threshold: number): string {
+  const parts = [`${r.by === "own" ? "bu telefon" : "karşıdan gelen"} · ${START_KIND[r.kind]}`];
+  parts.push(r.seek ? `son seek: ${SEEK_TYPE[r.seek.type]}, ${ms(r.seek.sinceMs)} önce` : "öncesinde seek yok");
+  if (r.end === null) parts.push("bekleniyor");
+  else if (r.end !== "playing") parts.push(`öğretmedi: ${START_END[r.end]} önce geldi`);
+  else {
+    parts.push(`playVideo→PLAYING ${ms(r.ms)}`);
+    if (r.slow !== null) {
+      parts.push(r.slow ? `yavaş: ${ms(r.resume * 1000)} devam süresini ${ms(threshold * 1000)}'den fazla aştı` : "devam kadar hızlı");
+    }
+    parts.push(r.pool ? `havuz: ${START_KIND[r.pool]}` : "öğretmedi: makul değil");
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * R5: one start for both phones: what the sender told, where its player was once it could be measured, and what
+ * that changed here. `ownPlay`: this phone's own Play of the same room state, when `r` is a later start of it here.
+ */
+function togetherText(r: StartRecord, ownPlay: StartRecord | undefined, threshold: number): string {
+  const late = r.late === null ? null : inWords(r.late, "geride", "ileride", "tam yerinde");
+  const parts: string[] = [];
+  let to = "ondan"; // what this phone was compared with: the sender where it was measured
+  if (r.by === "own") {
+    parts.push(`karşı telefona bildirildi: ${START_KIND[r.kind]}, ${ms(r.lead * 1000)}`);
+    if (late === null) parts.push("başlangıç ölçülmedi");
+    else {
+      parts.push(`ölçüldüğünde plana göre ${late}, o da bildirildi`);
+      parts.push(r.agreed ? "karşı telefon da buna göre" : "karşı telefonun onayı yok: bu telefon plana göre");
+    }
+    if (!r.aligned) return parts.join(" · ");
+  } else if (ownPlay) {
+    parts.push("bu telefonun kendi oynatması yeniden başladı: kendi öğrendiğiyle karar verdi");
+    if (!ownPlay.agreed) to = "plandan";
+  } else if (!r.sender) {
+    parts.push(
+      "gönderenin başlatma bilgisi yok (varsayılan başlatma, başka v2 sürümü, veritabanı ya da bu telefonun kendi oynatması): bu telefon kendi öğrendiğiyle karar verdi",
+    );
+  } else if (r.sender.kind === null) {
+    parts.push("gönderenin oynatıcısı zaten oynuyordu (ör. YouTube kontrolünden)");
+  } else {
+    parts.push(`gönderenin başlatması: ${START_KIND[r.sender.kind]}, ${ms(r.sender.lead)} (${r.sender.learned ? "ölçümü" : "ilk değer"})`);
+  }
+  if (late === null || r.off === null) {
+    if (r.sender) parts.push("gönderenin ölçümüyle karşılaştırılmadı");
+    return parts.join(" · ");
+  }
+  if (r.by === "remote") parts.push(`${r.sender ? "gönderen " : ""}ölçüldüğünde plana göre ${late}`);
+  const off = inWords(r.off * 1000, `${to} ileride`, `${to} geride`, "aynı yerde");
+  parts.push(`bu telefon ${off} (sınır ${ms(threshold * 1000)}) → ${r.aligned ? "bir kez hizalandı" : "hizalama gerekmedi"}`);
+  if (r.left !== null) parts.push(`seek ${ms(r.stop)} durdurdu, sonra ${inWords(r.left * 1000, "ileride", "geride", "aynı yerde")}`);
+  return parts.join(" · ");
 }
 
 /** ?sync=v2: the prototype's mode and revision on both phones, what it learned and its last decision. */
 function V2Info({ snap, e, v }: { snap: DebugSnapshot; e: EngineDebugInfo; v: SyncV2Info }) {
   const { mine, partner, mismatch } = snap.sync;
   const last = v.last;
+  const start = v.starts.at(-1) ?? null;
+  const ownPlay = v.starts.find((r) => r.by === "own" && r.eventId === start?.eventId && r !== start);
+  const slowObs = v.window.obs.filter((o) => o.slow).length;
   return (
     <div className="space-y-0.5 tabular-nums" data-testid="debug-engine">
       <p>
@@ -165,10 +264,22 @@ function V2Info({ snap, e, v }: { snap: DebugSnapshot; e: EngineDebugInfo; v: Sy
         data-resume={Math.round(v.leads.resume * 1000)}
         data-resume-seek={Math.round(v.leads.resumeSeek * 1000)}
         data-samples={`${v.samples.cold},${v.samples.resume},${v.samples.resumeSeek}`}
+        data-after-seek={Math.round(v.leads.afterSeek * 1000)}
+        data-samples-after-seek={v.samples.afterSeek}
       >
         Öğrenilen başlama: soğuk {ms(v.leads.cold * 1000)} ({v.samples.cold}) · seek&apos;siz {ms(v.leads.resume * 1000)} (
-        {v.samples.resume}) · seek&apos;li {ms(v.leads.resumeSeek * 1000)} ({v.samples.resumeSeek}) · seekLead{" "}
-        {ms(e.seekLead * 1000)}
+        {v.samples.resume}) · seek&apos;li {ms(v.leads.resumeSeek * 1000)} ({v.samples.resumeSeek}) · seek sonrası{" "}
+        {ms(v.leads.afterSeek * 1000)} ({v.samples.afterSeek}) · seekLead {ms(e.seekLead * 1000)}
+      </p>
+      <p
+        data-testid="debug-v2-window"
+        data-window={Math.round(v.window.ms)}
+        data-window-obs={v.window.obs.length}
+        data-window-slow={slowObs}
+        data-seek-type={v.seek?.type ?? ""}
+      >
+        Seek sonrası penceresi: {v.window.ms > 0 ? ms(v.window.ms) : "yok"} ({v.window.obs.length} ölçüm, {slowObs} yavaş) ·
+        son seek: {v.seek ? seekText(v.seek) : "yok"}
       </p>
       <p
         data-testid="debug-v2-last"
@@ -178,6 +289,33 @@ function V2Info({ snap, e, v }: { snap: DebugSnapshot; e: EngineDebugInfo; v: Sy
         data-miss={last?.miss === null || !last ? "" : Math.round(last.miss * 1000)}
       >
         Son başlatma: {last ? lastStartText(last, v.threshold) : "—"}
+      </p>
+      <p
+        data-testid="debug-v2-start"
+        data-kind={start?.kind ?? ""}
+        data-ms={start?.ms === null || !start ? "" : Math.round(start.ms)}
+        data-seek-type={start?.seek?.type ?? ""}
+        data-since-seek={start?.seek ? Math.round(start.seek.sinceMs) : ""}
+        data-slow={start?.slow === null || !start ? "" : start.slow ? "1" : "0"}
+        data-pool={start?.pool ?? ""}
+        data-end={start?.end ?? ""}
+      >
+        Son başlatma ölçümü: {start ? startText(start, v.threshold) : "—"}
+      </p>
+      <p
+        data-testid="debug-v2-together"
+        data-current={start ? (v.current ? "1" : "0") : ""}
+        data-sender={start?.sender ? (start.sender.kind ?? "playing") : ""}
+        data-sender-lead={start?.sender ? Math.round(start.sender.lead) : ""}
+        data-late={start?.late === null || !start ? "" : Math.round(start.late)}
+        data-off={start?.off === null || !start ? "" : Math.round(start.off * 1000)}
+        data-aligned={start?.aligned === null || !start ? "" : start.aligned ? "1" : "0"}
+        data-left={start?.left === null || !start ? "" : Math.round(start.left * 1000)}
+        data-agreed={start?.agreed === null || !start ? "" : start.agreed ? "1" : "0"}
+        data-aligns={v.aligns}
+      >
+        Ortak başlatma: {start && !v.current ? "(önceki başlatma) " : ""}
+        {start ? togetherText(start, ownPlay, v.threshold) : "—"} · hizalama: {v.aligns}, payı {ms(v.alignLead * 1000)}
       </p>
       <DriftLine e={e} />
     </div>
@@ -409,10 +547,15 @@ export default function DebugPanel({ debug }: { debug: DebugLog }) {
       </p>
       {snap.engine?.v2 && (
         <p className="text-[0.65rem] leading-snug text-dusk">
-          v2 (?sync=v2, deneme): Oynat&apos;a basan telefon seek yapmaz, odanın zamanını kendi öğrendiği başlama süresi kadar
-          ileri başlatır. Karşı telefon seek&apos;siz başlasa odadan ne kadar uzak kalacağını tahmin eder; fark{" "}
-          {ms(snap.engine.v2.threshold * 1000)}&apos;yi aşarsa seek yapar. Soğuk, seek&apos;siz ve seek&apos;li başlama
-          süreleri ayrı ayrı, son 5 ölçümün ortancasıyla öğrenilir. Sapma düzeltmesi ve duraklatılmış hizalama değişmedi.
+          v2 (?sync=v2, deneme): Oynat&apos;a basan telefon duraklatılmış videoda seek yapmaz, odanın zamanını kendi
+          öğrendiği başlama süresi kadar ileri başlatır ve başlatma türünü, süresini karşı telefona bildirir. Karşı telefon
+          seek gerekip gerekmediğine kendi öğrendiğiyle değil, bu bilgiyle karar verir: tahmini fark{" "}
+          {ms(snap.engine.v2.threshold * 1000)}&apos;yi aşarsa seek yapar (yerini kendi süresiyle de hesaplayabilir).
+          Gönderen, videosu düzenli oynayınca nereden başlamış olduğunu ölçer ve bir kez daha bildirir (1 saniyeden geç
+          kaldıysa önce kendi sapma düzeltmesi çalışır, ölçüm ondan sonradır); karşı telefon bunu onaylar, ondan{" "}
+          {ms(snap.engine.v2.threshold * 1000)}&apos;den uzaksa bir kez hizalanır. Soğuk, seek&apos;siz, seek&apos;li ve
+          seek sonrası başlama süreleri ayrı ayrı, son 5 ölçümün ortancasıyla öğrenilir. Sapma düzeltmesi ve duraklatılmış
+          hizalama değişmedi.
         </p>
       )}
     </section>
