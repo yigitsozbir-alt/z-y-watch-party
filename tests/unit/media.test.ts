@@ -106,6 +106,22 @@ describe("YouTube adapter (MediaPlayerAdapter)", () => {
     expect(log).toEqual([["destroy"]]);
   });
 
+  it("says when YouTube gives no time: 0 is then no position (R6 of ?sync=v2)", () => {
+    const at = (time: unknown) => {
+      const a = createYouTubeAdapter(ytPlayer({ time }).player, VID);
+      return [a.currentTime(), a.timeKnown!()];
+    };
+    expect(at(0)).toEqual([0, true]);
+    expect(at(33.7)).toEqual([33.7, true]);
+    for (const none of [undefined, null, Number.NaN, "0"]) expect(at(none)).toEqual([0, false]);
+    const { player } = ytPlayer();
+    player.getCurrentTime = () => {
+      throw new Error("not there yet");
+    };
+    const broken = createYouTubeAdapter(player, VID);
+    expect([broken.currentTime(), broken.timeKnown!()]).toEqual([0, false]);
+  });
+
   it("keeps the error messages", () => {
     expect(describePlayerError(150)).toBe(describePlayerError(101));
     expect(describePlayerError(150)).toContain("izin vermiyor");
@@ -141,6 +157,19 @@ describe("YouTube player factory", () => {
     };
     return { YT, made, created, mount, host, children, seen, events };
   }
+
+  it("asks YouTube for onAutoplayBlocked only when the page wants to hear of it (?debug=1&sync=v2)", () => {
+    const { YT, made, host, seen, events } = setup();
+    youtubeFactory(YT).create(host, { kind: "youtube", id: VID }, events);
+    expect(Object.keys(made[0].opts!.events!)).toEqual(["onReady", "onStateChange", "onError"]);
+
+    youtubeFactory(YT).create(host, { kind: "youtube", id: VID }, { ...events, onAutoplayBlocked: () => seen.push(["blocked"]) });
+    const { events: heard, ...options } = made[1].opts!;
+    expect(Object.keys(heard!)).toEqual(["onReady", "onStateChange", "onError", "onAutoplayBlocked"]);
+    expect(options).toEqual({ ...made[0].opts, events: undefined });
+    heard!.onAutoplayBlocked!({ target: {} as YTPlayer });
+    expect(seen).toEqual([["blocked"]]);
+  });
 
   it("mounts a player with the app's options, replacing what the host showed", () => {
     const { YT, made, mount, host, children, events } = setup();

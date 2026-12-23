@@ -85,12 +85,12 @@ test.describe("?debug=1&sync=v2 start prototype", () => {
     const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
     for (const page of [yigit, zumra]) {
       await expect(page.getByTestId("debug-sync")).toHaveAttribute("data-mode", "v2");
-      await expect(page.getByTestId("debug-sync")).toContainText("v2 deneme (sürüm 3");
+      await expect(page.getByTestId("debug-sync")).toContainText("v2 deneme (sürüm 4");
       await expect(page.getByTestId("debug-partner-sync")).toHaveAttribute("data-mode", "v2", { timeout: 8000 });
       await expect(page.getByTestId("debug-sync-mismatch")).toHaveCount(0);
       // the P4 line is replaced by the prototype's
       await expect(page.getByTestId("debug-p4")).toHaveCount(0);
-      expect(await engineOf(page)).toMatchObject({ startComp: false, v2: { version: 3 } });
+      expect(await engineOf(page)).toMatchObject({ startComp: false, v2: { version: 4 } });
     }
 
     await playAndPause(yigit, zumra);
@@ -134,8 +134,8 @@ test.describe("?debug=1&sync=v2 start prototype", () => {
       app: "zy-debug",
       version: 2,
       sync: "v2",
-      v2: { version: 3, thresholdMs: 300, samples: { cold: 1, resume: 1, resumeSeek: 0 } },
-      partnerSync: { mode: "v2", ver: 3 },
+      v2: { version: 4, thresholdMs: 300, samples: { cold: 1, resume: 1, resumeSeek: 0 } },
+      partnerSync: { mode: "v2", ver: 4 },
       syncMismatch: [],
     });
   });
@@ -402,7 +402,7 @@ test.describe("?debug=1&sync=v2: the start after a seek (R1-R4)", () => {
     const json = JSON.parse(await zumra.evaluate(() => navigator.clipboard.readText())) as {
       v2: { version: number; starts: Record<string, unknown>[]; window: { ms: number } };
     };
-    expect(json.v2.version).toBe(3);
+    expect(json.v2.version).toBe(4);
     expect(json.v2.starts.map((x) => [x.kind, x.pool, (x.lastSeek as { type: string } | null)?.type ?? null])).toEqual([
       ["cold", "cold", null],
       ["resume", "afterSeek", "room"],
@@ -751,8 +751,8 @@ test.describe("?debug=1&sync=v2: one start for both phones (R5)", () => {
   });
 
   test("the revision before on the other phone: no note either way, both stay on the plan, and the panels say why", async ({ context }) => {
-    // Yiğit's page hears what such a phone sends, Zümra's what such a phone would understand of v3
-    const { yigit, zumra } = await wiredPair(context, { yigit: { revision: 3 }, zumra: { revision: 2 } });
+    // Yiğit's page hears what such a phone sends, Zümra's what such a phone would understand of v4
+    const { yigit, zumra } = await wiredPair(context, { yigit: { revision: 4 }, zumra: { revision: 3 } });
     await playAndPause(yigit, zumra);
     await yigit.getByTestId("toggle-play").click();
     await expect.poll(async () => (await sharedOf(yigit)).start?.began ?? null).not.toBeNull(); // measured, and told
@@ -768,7 +768,7 @@ test.describe("?debug=1&sync=v2: one start for both phones (R5)", () => {
     await expect(yigit.getByTestId("debug-v2-together")).toContainText("karşı telefonun onayı yok");
     await expect(zumra.getByTestId("debug-v2-together")).toContainText("başlatma bilgisi yok");
     await expect(yigit.getByTestId("debug-sync-mismatch")).toHaveAttribute("data-reasons", "version", { timeout: 8000 });
-    await expect(yigit.getByTestId("debug-sync-mismatch")).toContainText("bu: 3, karşı: 2");
+    await expect(yigit.getByTestId("debug-sync-mismatch")).toContainText("bu: 4, karşı: 3");
   });
 
   test("the measured start is lost: both stay on the plan; after a reconnect both go by it and are together", async ({ context }) => {
@@ -801,5 +801,244 @@ test.describe("?debug=1&sync=v2: one start for both phones (R5)", () => {
     await yigit.waitForTimeout(1500);
     expect(Math.abs(await roomsApart(yigit, zumra))).toBeLessThan(50);
     expect(Math.abs(await ahead(yigit, zumra))).toBeLessThan(TOGETHER);
+  });
+});
+
+/** R6: from here on the first load of a cued video takes `ms`, with the states YouTube's real player reports; `refused`: how a blocked one ends */
+const firstLoad = (page: Page, ms: number, refused?: "event" | "stuck") =>
+  page.evaluate(([x, how]) => window.__zyFake!.setFirstLoad(x, how), [ms, refused] as const);
+
+/** a video nobody has played yet, on both phones; its first load takes `ms` */
+async function openFresh(yigit: Page, zumra: Page, ms: number, from = "") {
+  await openVideo(yigit, `https://youtu.be/${VIDEO}${from}`);
+  for (const page of [yigit, zumra]) {
+    await expect.poll(async () => (await fake(page)).videoId).toBe(VIDEO);
+    await firstLoad(page, ms);
+    // was the user ever asked to tap?
+    await page.evaluate(() => {
+      const w = window as unknown as { __asked: boolean };
+      w.__asked = false;
+      setInterval(() => (w.__asked ||= !!document.querySelector('[data-testid="join-banner"]')), 20);
+    });
+  }
+  await yigit.waitForTimeout(600);
+}
+const asked = (page: Page) => page.evaluate(() => (window as unknown as { __asked: boolean }).__asked);
+
+/** [command, reason] of every command a row lists */
+const reasonsOf = (row: Locator) =>
+  row
+    .locator("[data-step]")
+    .evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset).filter((d) => d.why).map((d) => [d.step!, d.why!]));
+
+interface Log {
+  v2: {
+    autoplay: { blockedEvents: number; verdict: string; note: string };
+    starts: { kind: string; from: { state: string; t: number }; seekTo: number | null; blockedMs: number | null; end: string | null }[];
+    log: { ms: number; what: string; why?: string; t: number | null }[];
+  };
+}
+async function copied(page: Page): Promise<Log> {
+  await page.getByRole("button", { name: "Kopyala (JSON)" }).click();
+  await expect(page.getByTestId("debug-copy-status")).toHaveText("Kopyalandı");
+  return JSON.parse(await page.evaluate(() => navigator.clipboard.readText())) as Log;
+}
+
+test.describe("?debug=1&sync=v2: the first start (R6-R8)", () => {
+  for (const [ms, corrections, pool] of [
+    [2000, 0, "cold"],
+    // more than the drift limit later than planned: moved on once, as the picture comes; 2.5 s and more is never learned
+    [3200, 1, null],
+  ] as const)
+    test(`a video at its beginning whose first load takes ${ms} ms: playVideo once on each phone, from 0:00, and no needless question`, async ({
+      context,
+    }) => {
+      const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+      await openFresh(yigit, zumra, ms);
+      await yigit.getByTestId("toggle-play").click();
+      const sent = rows(yigit, { dir: "out", kind: "play", origin: "app" }).first();
+      const received = rows(zumra, { dir: "in", kind: "play", origin: "broadcast" }).first();
+      for (const [page, row, by] of [
+        [yigit, sent, "own"],
+        [zumra, received, "room"],
+      ] as const) {
+        const s = await lastStarted(page);
+        expect(s).toMatchObject({ kind: "cold", st: 5, t: 0, seekTo: null, blocked: null, pool });
+        expect(s.ms!).toBeGreaterThan(ms - 50);
+        expect(s.ms!).toBeLessThan(ms + 400);
+        expect((await stepsOf(row)).slice(0, 4)).toEqual(["playVideo", "UNSTARTED", "BUFFERING", "PLAYING"]);
+        expect((await reasonsOf(row))[0]).toEqual(["playVideo", `${by}:start`]);
+        const at = Number(await row.locator('[data-step="PLAYING"]').first().getAttribute("data-cur"));
+        expect(at).toBeLessThan(0.1); // nothing of the beginning was skipped
+        await expect(page.getByTestId("debug-v2-last")).toContainText("video zaten en başında");
+        // the panel names the reason next to the command
+        await expect(row.locator('[data-step="playVideo"]').first()).toContainText(`neden: ${by === "own" ? "bu telefonun düğmesi" : "gelen oda durumu"}, başlatma`);
+        await expect(page.locator("[data-held]")).toHaveAttribute("data-held", "0");
+      }
+      await yigit.waitForTimeout(3500);
+      for (const page of [yigit, zumra]) {
+        expect(await asked(page)).toBe(false);
+        expect(await engineOf(page)).toMatchObject({ v2: { samples: { cold: pool ? 1 : 0 } } });
+      }
+      expect(Math.abs(await ahead(yigit, zumra))).toBeLessThan(TOGETHER);
+      for (const [row, by] of [
+        [sent, "own"],
+        [received, "room"],
+      ] as const)
+        expect(await reasonsOf(row)).toEqual([["playVideo", `${by}:start`], ...Array(corrections).fill(["seekTo", "player:drift"])]);
+    });
+
+  test("a video opened at 0:30: the first start is still placed there on both phones", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await openFresh(yigit, zumra, 900, "?t=30");
+    await yigit.getByTestId("toggle-play").click();
+    for (const [page, row, by] of [
+      [yigit, rows(yigit, { dir: "out", kind: "play", origin: "app" }).first(), "own"],
+      [zumra, rows(zumra, { dir: "in", kind: "play", origin: "broadcast" }).first(), "room"],
+    ] as const) {
+      const s = await lastStarted(page);
+      expect(s).toMatchObject({ kind: "cold", st: 5, t: 30 });
+      expect(s.seekTo!).toBeGreaterThanOrEqual(30);
+      expect(s.seekTo!).toBeLessThan(30.6);
+      expect((await reasonsOf(row)).slice(0, 2)).toEqual([
+        ["seekTo", `${by}:place`],
+        ["playVideo", `${by}:start`],
+      ]);
+      const at = Number(await row.locator('[data-step="PLAYING"]').first().getAttribute("data-cur"));
+      expect(at).toBeGreaterThanOrEqual(30);
+      expect(at).toBeLessThan(30.7);
+    }
+  });
+
+  test("the browser refuses the other phone's first start: YouTube's onAutoplayBlocked is recorded, the question comes as before, one tap joins", async ({
+    context,
+  }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: `${V2}&autoplay=blocked` });
+    await openFresh(yigit, zumra, 700);
+    const line = zumra.getByTestId("debug-v2-autoplay");
+    await expect(line).toHaveAttribute("data-blocks", "0");
+    await expect(line).toContainText("bildirilmedi; bu, engellenmediğini kanıtlamaz");
+    await yigit.getByTestId("toggle-play").click();
+    await expect(line).toHaveAttribute("data-blocks", /^[1-9]/); // the second try, 1.5 s later, is refused too
+    expect(Number(await line.getAttribute("data-blocked-ms"))).toBeGreaterThan(250);
+    expect(Number(await line.getAttribute("data-blocked-ms"))).toBeLessThan(700);
+    await expect(line).toContainText(/[1-9]\d* kez bildirildi, son başlatmada playVideo'dan \d+ ms sonra/);
+    // what the engine does is what it did: it tries again, then asks
+    await expect(zumra.getByTestId("join-banner")).toBeVisible();
+    expect((await fake(zumra)).state).not.toBe(1);
+    await zumra.getByTestId("join-banner").getByRole("button").click();
+    await expect.poll(async () => (await fake(zumra)).state).toBe(1);
+    await expect(zumra.getByTestId("join-banner")).toHaveCount(0);
+    await zumra.waitForTimeout(2500);
+    expect(Math.abs(await ahead(yigit, zumra))).toBeLessThan(1000); // the drift limit, as after any tap
+
+    // the page goes and comes back: that is in the log too
+    await zumra.evaluate(() => {
+      for (const v of ["hidden", "visible"]) {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }
+    });
+    const { v2 } = await copied(zumra);
+    expect(v2.autoplay.verdict).toBe("blocked");
+    expect(v2.autoplay.blockedEvents).toBeGreaterThanOrEqual(1);
+    expect(v2.starts[0]).toMatchObject({ kind: "cold", from: { state: "CUED", t: 0 }, seekTo: null, blockedMs: expect.any(Number) });
+    const what = v2.log.map((x) => x.what);
+    expect(what.slice(0, 2)).toEqual(["playVideo", "onAutoplayBlocked"]);
+    expect(what.slice(-2)).toEqual(["PAGE_HIDDEN", "PAGE_VISIBLE"]);
+    for (const x of v2.log) expect(x.why !== undefined, x.what).toBe(/^(seekTo|(play|pause)Video|(cue|load)VideoById)$/.test(x.what));
+    expect(v2.log.map((x) => x.why).filter(Boolean)).toEqual(expect.arrayContaining(["room:start", "tick:retry", "tap:place", "tap:start"]));
+    // both on the phone's own clock, in order
+    expect(v2.log.map((x) => x.ms)).toEqual(v2.log.map((x) => x.ms).sort((a, b) => a - b));
+    // the room pauses: the line still tells of that start, and says that it is over
+    await pauseBoth(yigit, zumra);
+    await expect(line).toContainText("önceki başlatmada playVideo'dan");
+    // a new measurement starts empty: what was refused before it is not in it
+    await zumra.getByRole("button", { name: "Temizle" }).click();
+    await expect(line).toHaveAttribute("data-blocks", "0");
+    expect((await copied(zumra)).v2).toMatchObject({ autoplay: { blockedEvents: 0, verdict: "unknown" }, log: [] });
+    // Yiğit's browser refused nothing, or did not say so: the copy never claims that autoplay is allowed
+    const own = await copied(yigit);
+    expect(own.v2.autoplay).toMatchObject({ blockedEvents: 0, verdict: "unknown", note: expect.stringContaining("kanıtlamaz") });
+  });
+
+  test("a refused first start that says nothing and stays BUFFERING: the question comes after five seconds, one tap joins", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: `${V2}&autoplay=blocked` });
+    await openFresh(yigit, zumra, 700);
+    await firstLoad(zumra, 700, "stuck");
+    await yigit.getByTestId("toggle-play").click();
+    await expect.poll(async () => (await fake(yigit)).state).toBe(1);
+    await zumra.waitForTimeout(3000);
+    expect(await asked(zumra)).toBe(false); // it looks just like a slow load
+    await expect(zumra.getByTestId("join-banner")).toBeVisible({ timeout: 4000 });
+    await expect(zumra.getByTestId("debug-v2-autoplay")).toHaveAttribute("data-blocks", "0");
+    await zumra.getByTestId("join-banner").getByRole("button").click();
+    await expect.poll(async () => (await fake(zumra)).state).toBe(1);
+    await expect(zumra.getByTestId("join-banner")).toHaveCount(0);
+  });
+
+  test("one extremely slow resume (R7) is kept and shown, but does not plan the next plays; from the third resume on all of them count", async ({
+    context,
+  }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await playAndPause(yigit, zumra);
+    const line = yigit.getByTestId("debug-v2-leads");
+    /** Yiğit's Play after a pause; what it planned with (ms) */
+    const resume = async (nth: number) => {
+      await yigit.getByTestId("toggle-play").click();
+      await expect.poll(async () => (await v2Of(yigit)).samples.resume, { timeout: 8000 }).toBe(nth);
+      const s = await lastStarted(yigit);
+      expect(s).toMatchObject({ by: "own", kind: "resume", seekTo: null, seek: null });
+      const row = rows(yigit, { dir: "out", kind: "play", origin: "app" }).first();
+      await expect(yigit.getByTestId("debug-v2-start")).toContainText("bu telefon · seek'siz devam · kendi seek'i yok · öncesinde kullanıcı seek'i yok");
+      expect((await stepsOf(row)).slice(0, 3)).toEqual(["playVideo", "BUFFERING", "PLAYING"]);
+      return s;
+    };
+    // as slow as the one measured on the iPhone among normal ones (1892 ms)
+    await yigit.evaluate(() => window.__zyFake!.setStall(1772));
+    const slow = await resume(1);
+    expect(slow.ms!).toBeGreaterThan(1850);
+    expect(slow.lead).toBe(0.25);
+    await expect(line).toHaveAttribute("data-held", "1");
+    await expect(line).toContainText("1, 1 aşırı yavaş: henüz sayılmıyor");
+    expect((await v2Of(yigit)).leads.resume).toBe(0.25);
+    await yigit.waitForTimeout(1500);
+    await pauseBoth(yigit, zumra);
+    // planned as if it had never been; this one counts at once
+    const next = await resume(2);
+    expect(next.lead).toBe(0.25);
+    expect(next.ms!).toBeLessThan(600);
+    await expect(line).toHaveAttribute("data-held", "1");
+    expect((await v2Of(yigit)).leads.resume * 1000).toBeCloseTo(next.ms!, 0);
+    await yigit.waitForTimeout(500);
+    await pauseBoth(yigit, zumra);
+    // three: the median leaves the slow one out by itself
+    const third = await resume(3);
+    expect(third.lead * 1000).toBeCloseTo(next.ms!, 0);
+    await expect(line).toHaveAttribute("data-held", "0");
+    await expect(line).not.toContainText("aşırı yavaş");
+    expect((await v2Of(yigit)).leads.resume * 1000).toBeCloseTo(Math.max(next.ms!, third.ms!), 0);
+  });
+
+  test("the default start of the same slow video is what it was: placed, tried again and asked, with nothing of R6-R8 in the panel", async ({
+    context,
+  }) => {
+    const { yigit, zumra } = await pair(context, { yigit: "?debug=1", zumra: "?debug=1" });
+    await openFresh(yigit, zumra, 3200);
+    await yigit.getByTestId("toggle-play").click();
+    await expect.poll(async () => (await fake(yigit)).state).toBe(1);
+    const sent = rows(yigit, { dir: "out", kind: "play", origin: "app" }).first();
+    // P4: the seek to 0:00, then the load looks like a refused start
+    expect((await stepsOf(sent)).slice(0, 7)).toEqual(["seekTo", "UNSTARTED", "BUFFERING", "UNSTARTED", "playVideo", "seekTo", "UNSTARTED"]);
+    expect(await reasonsOf(sent)).toEqual([]);
+    expect(await asked(yigit)).toBe(true);
+    await expect(yigit.getByTestId("debug-v2-autoplay")).toHaveCount(0);
+    await expect(yigit.getByTestId("debug-panel")).not.toContainText("neden:");
+    // YouTube is not even asked for the event
+    for (const page of [yigit, zumra])
+      expect(
+        await page.evaluate(() => Object.keys((window as unknown as { __zyFake: { player: { events: object } } }).__zyFake.player.events)),
+      ).toEqual(["onReady", "onStateChange", "onError"]);
   });
 });

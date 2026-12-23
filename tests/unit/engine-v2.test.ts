@@ -178,11 +178,11 @@ const plan = (st: number, t: number, s: PlaybackState, extra: Partial<Parameters
   planStart({ st, t, s, now: NOW, duration: 600, lead: LEADS, threshold: SYNC_V2.startThreshold, ...extra });
 
 describe("v2 settings", () => {
-  it("the prototype's constants: revision 3, a 300 ms threshold, w = 0 (no wait), priors from the iPhone measurements", () => {
+  it("the prototype's constants: revision 4, a 300 ms threshold, w = 0 (no wait), priors from the iPhone measurements", () => {
     expect(SYNC_V2).toEqual({
-      version: 3,
+      version: 4,
       startThreshold: 0.3,
-      prior: { cold: 0.8, resume: 0.25, resumeSeek: 0.75, afterSeek: 0.9 },
+      prior: { cold: 1.3, resume: 0.25, resumeSeek: 0.75, afterSeek: 0.9 },
       samples: 5,
       maxLead: 2.5,
     });
@@ -284,8 +284,8 @@ describe("H1: our own Play in v2", () => {
     const now = cold.clock.wall;
     cold.engine.play();
     expect(cold.player.log).toEqual(["seek:7.00", "play"]);
-    expect(cold.published.at(-1)).toMatchObject({ pos: 7, at: now + 800 });
-    expect(v2of(cold).last).toEqual({ by: "own", kind: "cold", seekTo: 7, miss: null, lead: 0.8 });
+    expect(cold.published.at(-1)).toMatchObject({ pos: 7, at: now + 1300 });
+    expect(v2of(cold).last).toEqual({ by: "own", kind: "cold", seekTo: 7, miss: null, lead: 1.3 });
 
     const end = pausedRoom({ syncV2: true });
     end.player.t = 599.8; // paused at the very end: Play starts it again from 0
@@ -359,8 +359,8 @@ describe("H2: the other phone's play in v2", () => {
     const r = pausedRoom({ syncV2: true });
     r.player.st = PS.CUED;
     r.engine.applyRemote(r.remote({ pos: 7, playing: true }));
-    expect(r.player.log).toEqual(["seek:7.80", "play"]);
-    expect(v2of(r).last).toMatchObject({ by: "remote", kind: "cold", seekTo: expect.closeTo(7.8, 9), miss: null });
+    expect(r.player.log).toEqual(["seek:8.30", "play"]);
+    expect(v2of(r).last).toMatchObject({ by: "remote", kind: "cold", seekTo: expect.closeTo(8.3, 9), miss: null });
   });
 
   it("P4 is not used in v2 (no seek to target + startLead), and the default engine still uses it", () => {
@@ -407,7 +407,7 @@ describe("H3: start latencies learned apart", () => {
     r.engine.play();
     r.pass(300);
     r.engine.onPlayerState(PS.PLAYING);
-    expect(v2of(r)).toMatchObject({ leads: { cold: 0.8, resume: 0.3, resumeSeek: 0.75 }, samples: { cold: 0, resume: 1, resumeSeek: 0 } });
+    expect(v2of(r)).toMatchObject({ leads: { cold: 1.3, resume: 0.3, resumeSeek: 0.75 }, samples: { cold: 0, resume: 1, resumeSeek: 0 } });
 
     // the room pauses; this phone ends up 0.8 s off; the room's play needs a seek: 900 ms
     r.engine.applyRemote(r.remote({ pos: r.player.t, playing: false }));
@@ -416,7 +416,7 @@ describe("H3: start latencies learned apart", () => {
     expect(r.player.log.at(-2)).toMatch(/^seek:/);
     r.pass(900);
     r.engine.onPlayerState(PS.PLAYING);
-    expect(v2of(r)).toMatchObject({ leads: { cold: 0.8, resume: 0.3, resumeSeek: 0.9 }, samples: { cold: 0, resume: 1, resumeSeek: 1 } });
+    expect(v2of(r)).toMatchObject({ leads: { cold: 1.3, resume: 0.3, resumeSeek: 0.9 }, samples: { cold: 0, resume: 1, resumeSeek: 1 } });
 
     // a cued player: a cold start of 1.2 s
     r.engine.applyRemote(r.remote({ pos: 20, playing: false }));
@@ -574,7 +574,7 @@ describe("the default start is unchanged", () => {
     expect(v2.log).not.toContain("seek:7.15"); // our resume: no seek
     expect(v2.published[0].at - def.published[0].at).toBe(250); // the room started after our start
     // our resume, the room's play from 12 s (this player stood at our pause: a seek) and the cued start
-    expect(v2.info.v2).toMatchObject({ version: 3, threshold: 0.3, samples: { cold: 1, resume: 1, resumeSeek: 1 } });
+    expect(v2.info.v2).toMatchObject({ version: 4, threshold: 0.3, samples: { cold: 1, resume: 1, resumeSeek: 1 } });
   });
 });
 
@@ -596,7 +596,7 @@ describe("R1: the start after a seek is learned apart", () => {
     r.engine.onPlayerState(PS.PLAYING);
     const v = v2of(r);
     expect(v.samples).toEqual({ ...nothing, resume: 1 });
-    expect(v.leads).toEqual({ cold: 0.8, resume: 0.28, resumeSeek: 0.75, afterSeek: 0.9 });
+    expect(v.leads).toEqual({ cold: 1.3, resume: 0.28, resumeSeek: 0.75, afterSeek: 0.9 });
     expect(v.window).toEqual({ ms: 0, obs: [{ gapMs: 2000, slow: false }] });
     expect(v.seek).toBeNull(); // it played: the seek's load is over
     expect(v.starts).toEqual([
@@ -605,6 +605,8 @@ describe("R1: the start after a seek is learned apart", () => {
         by: "own",
         eventId: r.published.at(-1)!.eventId,
         kind: "resume",
+        st: PS.PAUSED,
+        t: 40,
         seekTo: null,
         seek: { type: "app", by: "yigit", sinceMs: 2000, dist: 33 },
         windowMs: 0,
@@ -614,6 +616,7 @@ describe("R1: the start after a seek is learned apart", () => {
         slow: false,
         pool: "resume",
         end: "playing",
+        blocked: null,
         sender: null,
         late: null,
         off: null,
@@ -635,7 +638,7 @@ describe("R1: the start after a seek is learned apart", () => {
     r.engine.onPlayerState(PS.PLAYING);
     const v = v2of(r);
     expect(v.samples).toEqual({ ...nothing, afterSeek: 1 });
-    expect(v.leads).toEqual({ cold: 0.8, resume: 0.25, resumeSeek: 0.75, afterSeek: 0.903 });
+    expect(v.leads).toEqual({ cold: 1.3, resume: 0.25, resumeSeek: 0.75, afterSeek: 0.903 });
     expect(v.window).toEqual({ ms: 101, obs: [{ gapMs: 100, slow: true }] });
     expect(v.starts.at(-1)).toMatchObject({
       kind: "resume",
@@ -1040,7 +1043,7 @@ describe("R1: the start after a seek is learned apart", () => {
     // what the other phone told, too (R5)
     r.engine.applyRemote(r.remote({ pos: 50, playing: false, at: r.clock.wall + 900 }));
     r.player.st = PS.PAUSED;
-    r.engine.applyRemote(r.remote({ pos: 50, playing: true, at: r.clock.wall + 1000, start: { ver: 3, kind: "resume", lead: 250, learned: false } }));
+    r.engine.applyRemote(r.remote({ pos: 50, playing: true, at: r.clock.wall + 1000, start: { ver: 4, kind: "resume", lead: 250, learned: false } }));
     v2of(r).starts.at(-1)!.sender!.lead = 5;
     expect(v2of(r).starts.at(-1)!.sender).toEqual({ kind: "resume", lead: 250, learned: false });
   });
@@ -1130,7 +1133,7 @@ describe("R1: the start after a seek is learned apart", () => {
 describe("R5: one start for both phones", () => {
   const V2 = { syncV2: true };
   /** what a v2 phone puts on its play: a resume it expects to take 250 ms, unless said otherwise */
-  const note = (p: Partial<StartNote> = {}): StartNote => ({ ver: 3, kind: "resume", lead: 250, learned: false, ...p });
+  const note = (p: Partial<StartNote> = {}): StartNote => ({ ver: 4, kind: "resume", lead: 250, learned: false, ...p });
   /** the same play again, with the sender's start measured `late` ms after the planned one */
   const measured = (s: PlaybackState, late: number): PlaybackState => ({ ...s, start: { ...s.start!, began: s.at + late } });
   /** as the phone that goes by it sends it back (one in another mode or version may send back what it holds: without that) */
@@ -1182,24 +1185,24 @@ describe("R5: one start for both phones", () => {
       return s.start;
     };
     // not measured on this phone yet: the priors, and it says so
-    expect(own()).toEqual({ ver: 3, kind: "resume", lead: 250, learned: false });
-    expect(own((r) => (r.player.st = PS.CUED))).toEqual({ ver: 3, kind: "cold", lead: 800, learned: false });
-    expect(own((r) => (r.player.t = 599.8))).toEqual({ ver: 3, kind: "resumeSeek", lead: 750, learned: false }); // a replay from 0
+    expect(own()).toEqual({ ver: 4, kind: "resume", lead: 250, learned: false });
+    expect(own((r) => (r.player.st = PS.CUED))).toEqual({ ver: 4, kind: "cold", lead: 1300, learned: false });
+    expect(own((r) => (r.player.t = 599.8))).toEqual({ ver: 4, kind: "resumeSeek", lead: 750, learned: false }); // a replay from 0
     const learned = own((r) => {
       learnsAfterSeek(r, 903);
       r.engine.seekTo(60);
       r.pass(50);
     });
-    expect(learned).toEqual({ ver: 3, kind: "afterSeek", lead: 903, learned: true });
+    expect(learned).toEqual({ ver: 4, kind: "afterSeek", lead: 903, learned: true });
     // the player already moves: nothing to plan
-    expect(own((r) => (r.player.st = PS.BUFFERING))).toEqual({ ver: 3, kind: null, lead: 0, learned: false });
+    expect(own((r) => (r.player.st = PS.BUFFERING))).toEqual({ ver: 4, kind: null, lead: 0, learned: false });
   });
 
   it("a play on YouTube's own controls says so: its player already plays", () => {
     const r = pausedRoom(V2);
     starts(r, 250);
     expect(r.published).toHaveLength(1);
-    expect(r.published[0]).toMatchObject({ playing: true, pos: 7, at: r.clock.wall, start: { ver: 3, kind: null, lead: 0, learned: false } });
+    expect(r.published[0]).toMatchObject({ playing: true, pos: 7, at: r.clock.wall, start: { ver: 4, kind: null, lead: 0, learned: false } });
     // PLAYING came 200 ms after the video had moved again, as YouTube may report it: the real start is measured here too
     r.player.t += 0.2;
     r.run(1000);
@@ -1315,9 +1318,9 @@ describe("R5: one start for both phones", () => {
       return [r.player.log, v2of(r).last!.lead];
     };
     expect(receive({ kind: "cold", lead: 1300 })).toEqual([["seek:7.04", "play"], 1.3]);
-    expect(receive({ kind: "resume", lead: 250 })).toEqual([["seek:7.59", "play"], 0.8]);
+    expect(receive({ kind: "resume", lead: 250 })).toEqual([["seek:8.09", "play"], 1.3]);
     // YouTube's controls: the sender already played when it told us, so this phone's own latency counts
-    expect(receive({ kind: null, lead: 0 })).toEqual([["seek:7.84", "play"], 0.8]);
+    expect(receive({ kind: null, lead: 0 })).toEqual([["seek:8.34", "play"], 1.3]);
   });
 
   it("where both phones seek (a cued video, a replay) this one's own latency aims its seek only when both have measured theirs", () => {
@@ -1440,9 +1443,9 @@ describe("R5: one start for both phones", () => {
     starts(r, 880); // planned: 250 ms
     r.run(250); // t0 + 1130: our own commands still settle
     expect(r.announced).toEqual([]);
-    expect(r.engine.shared!.start).toEqual({ ver: 3, kind: "resume", lead: 250, learned: false });
+    expect(r.engine.shared!.start).toEqual({ ver: 4, kind: "resume", lead: 250, learned: false });
     r.run(250);
-    const told = { ...play, start: { ver: 3, kind: "resume", lead: 250, learned: false, began: t0 + 880 } };
+    const told = { ...play, start: { ver: 4, kind: "resume", lead: 250, learned: false, began: t0 + 880 } };
     expect(r.announced).toEqual([told]);
     expect(r.engine.debugInfo().lastDrift).toBeCloseTo(-0.63, 6); // the same tick goes on to the drift correction
     r.run(5000);
@@ -1551,7 +1554,7 @@ describe("R5: one start for both phones", () => {
       heard(with630),
       measured(play, 500),
       { ...play, start: undefined },
-      { ...with630, start: { ...with630.start!, ver: 4 } }, // another revision's
+      { ...with630, start: { ...with630.start!, ver: 5 } }, // another revision's
       { ...with630, at: play.at - 1500 }, // that phone holds another time for it, so the start is too far off there
       { ...with630, playing: false },
     ];
@@ -1788,7 +1791,7 @@ describe("R5: one start for both phones", () => {
     tube.player.t -= 0.6;
     tube.run(1500);
     expect(tube.announced).toHaveLength(1);
-    expect(tube.announced[0].start).toEqual({ ver: 3, kind: null, lead: 0, learned: false, began: expect.closeTo(tube.published[0].at + 600, 3) });
+    expect(tube.announced[0].start).toEqual({ ver: 4, kind: null, lead: 0, learned: false, began: expect.closeTo(tube.published[0].at + 600, 3) });
     expect(tube.engine.debugInfo().lastDrift).toBeCloseTo(-0.6, 6); // the plan, until it is heard
     tube.engine.applyRemote(heard(tube.announced[0]));
     tube.run(1000);
@@ -2383,17 +2386,17 @@ describe("R5: one start for both phones", () => {
     expect(plain).toMatchObject({ sender: null, has: false });
     const slow = { kind: "afterSeek" as const, lead: 850 };
     for (const bad of [
-      { ...note(slow), ver: 2 },
-      { ...note(slow), ver: 4 },
-      { ...note(slow), ver: "3" },
+      { ...note(slow), ver: 3 },
+      { ...note(slow), ver: 5 },
+      { ...note(slow), ver: "4" },
       { kind: "afterSeek", lead: 850 },
       { ...note(slow), kind: "later" },
-      { ver: 3, lead: 850 },
+      { ver: 4, lead: 850 },
       { ...note(slow), lead: -1 },
       { ...note(slow), lead: 2501 },
       { ...note(slow), lead: Number.NaN },
       { ...note(slow), lead: "850" },
-      { ver: 3, kind: "afterSeek" },
+      { ver: 4, kind: "afterSeek" },
       null,
       7,
       "afterSeek",

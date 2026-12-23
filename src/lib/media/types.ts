@@ -31,6 +31,11 @@ export interface MediaPlayerEvents {
   onReady(): void;
   onStateChange(state: number): void;
   onError(message: string): void;
+  /**
+   * The provider says that the browser refused to start playback. Only asked for when given
+   * (?debug=1&sync=v2); that it never comes does not prove that nothing was refused.
+   */
+  onAutoplayBlocked?(): void;
 }
 
 /**

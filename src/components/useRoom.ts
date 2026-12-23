@@ -246,6 +246,7 @@ export function useRoom(backend: Backend, member: Member) {
       : undefined;
 
     const onVisibility = () => {
+      if (eng.v2) debug?.onPage(document.visibilityState === "hidden"); // recorded in ?sync=v2 only
       if (document.visibilityState === "hidden") {
         eng.onHidden();
         return;

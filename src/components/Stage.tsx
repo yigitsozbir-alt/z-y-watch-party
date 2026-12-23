@@ -65,6 +65,14 @@ export default function Stage({
           onError: (text) => {
             if (!cancelled) setPlayerError({ video: adapter?.videoId() ?? null, text });
           },
+          // ?debug=1&sync=v2 only: recorded, never acted on
+          ...(engine.v2
+            ? {
+                onAutoplayBlocked: () => {
+                  if (!cancelled) engine.onAutoplayBlocked();
+                },
+              }
+            : {}),
         });
       },
       (err: Error) => {

@@ -14,7 +14,16 @@
  * Nothing is stored on the server; the log lives in this tab and can be copied as JSON.
  */
 
-import { PS, median, type EngineDebugInfo, type PlayerCall, type SeekInfo, type TraceEvent, type TraceKind } from "../sync/engine";
+import {
+  PS,
+  median,
+  type CallReason,
+  type EngineDebugInfo,
+  type PlayerCall,
+  type SeekInfo,
+  type TraceEvent,
+  type TraceKind,
+} from "../sync/engine";
 
 /** The other phone's player, read when it answered our ping. */
 export interface PartnerPosition {
@@ -59,7 +68,10 @@ export interface DebugStep {
   dt: number;
   /** server-synchronised epoch ms: lines up with the other phone's steps (within the clocks' error) */
   srv: number;
-  /** a YouTube IFrame API call (seekTo, playVideo, ...) or a state the player reported (PLAYING, ...) */
+  /**
+   * a YouTube IFrame API call (seekTo, playVideo, ...) or a state the player reported (PLAYING, ...);
+   * ?sync=v2 (R8): also onAutoplayBlocked, PAGE_HIDDEN and PAGE_VISIBLE
+   */
   what: string;
   /** seekTo / load: where it goes (s) */
   t: number | null;
@@ -67,6 +79,8 @@ export interface DebugStep {
   cur: number | null;
   /** where the room's timeline was at that moment (s) */
   room: number | null;
+  /** ?sync=v2 only (R8, absent otherwise): why the engine gave this call */
+  why?: CallReason;
 }
 
 export interface DebugRow {
@@ -175,6 +189,11 @@ export interface DebugSnapshot {
   offset: OffsetSummary;
   /** which start each phone uses (mine: null until the engine can be read), and why they differ */
   sync: { mine: SyncIdentity | null; partner: SyncIdentity | null; mismatch: SyncMismatch[] };
+  /**
+   * ?sync=v2 only (R8, absent otherwise): how often YouTube said that the browser refused a start
+   * (onAutoplayBlocked) since the log was last cleared; 0 does not prove that none was
+   */
+  blocked?: number;
 }
 
 const ID_MAX = 64;
@@ -290,6 +309,12 @@ const CALL_NAME: Record<PlayerCall, string> = {
 
 const CALL_NAMES = new Set(Object.values(CALL_NAME));
 
+/** R8 (?sync=v2): steps that are neither a command nor a state of the player, but may explain one */
+const BLOCKED = "onAutoplayBlocked";
+const HIDDEN = "PAGE_HIDDEN";
+const VISIBLE = "PAGE_VISIBLE";
+const EVENT_NAMES = new Set([BLOCKED, HIDDEN, VISIBLE]);
+
 /** A step that is a command given to the player (the others are states it reported). */
 export function isCallStep(what: string): boolean {
   return CALL_NAMES.has(what);
@@ -336,6 +361,7 @@ interface StepState {
   t: number | null;
   cur: number | null;
   room: number | null;
+  why?: CallReason;
 }
 
 /**
@@ -388,6 +414,10 @@ export class DebugLog {
   readonly tab: string;
   private rows: RowState[] = [];
   private steps: StepState[] = [];
+  /** steps that no longer fit (the oldest go first) */
+  private dropped = 0;
+  /** R8 (?sync=v2): onAutoplayBlocked events since the log was cleared */
+  private blocked = 0;
   private rtts: number[] = [];
   private offsets: OffsetSample[] = [];
   private pings = new Map<string, { mono: number; me: EngineDebugInfo | null }>();
@@ -460,6 +490,7 @@ export class DebugLog {
       engine,
       offset: this.offsetSummary(),
       sync: { mine, partner: this.partnerSync, mismatch: mine ? syncMismatch(mine, this.partnerSync) : [] },
+      ...(engine?.v2 ? { blocked: this.blocked } : {}),
     };
     this.listeners.forEach((fn) => fn());
   }
@@ -467,6 +498,7 @@ export class DebugLog {
   clear(): void {
     this.rows = [];
     this.steps = [];
+    this.dropped = this.blocked = 0;
     this.rtts = [];
     this.offsets = [];
     this.changed();
@@ -511,7 +543,18 @@ export class DebugLog {
                 resumeSeek: round(v2.leads.resumeSeek * 1000),
                 afterSeek: round(v2.leads.afterSeek * 1000),
               },
+              // what is planned with until a kind has a sample that counts. cold: on trial, for a video's first
+              // start only; coldAgain: a cued or ended video that this player had been told to play before
+              priorsMs: {
+                cold: round(v2.prior.cold * 1000),
+                coldAgain: round(v2.prior.coldAgain * 1000),
+                resume: round(v2.prior.resume * 1000),
+                resumeSeek: round(v2.prior.resumeSeek * 1000),
+                afterSeek: round(v2.prior.afterSeek * 1000),
+              },
               samples: { ...v2.samples },
+              // R7: resume samples so slow that they do not count until there are three
+              held: v2.held,
               last: v2.last
                 ? {
                     by: v2.last.by,
@@ -533,6 +576,8 @@ export class DebugLog {
                 by: r.by,
                 eventId: r.eventId,
                 kind: r.kind,
+                // R8: the player just before the start's own commands (t null: YouTube gave no time)
+                from: { state: stateName(r.st), t: r3(r.t) },
                 seekTo: r3(r.seekTo),
                 lastSeek: publicSeek(r.seek),
                 windowMs: round(r.windowMs),
@@ -542,6 +587,7 @@ export class DebugLog {
                 slow: r.slow,
                 pool: r.pool,
                 end: r.end,
+                blockedMs: r.blocked === null ? null : round(r.blocked),
                 // R5: the sender's start as it was told here; how much later than planned the sender (own: this
                 // phone) was when it could be measured (+ later); how far this phone was from that start once both
                 // went by it (+ ahead), whether it was moved, how long that stopped it and how far off it was then;
@@ -559,6 +605,29 @@ export class DebugLog {
               current: v2.current,
               aligns: v2.aligns,
               alignLeadMs: round(v2.alignLead * 1000),
+              // R8: what YouTube said about autoplay since the log was cleared. It is never "allowed": a player may
+              // refuse without saying so
+              autoplay: {
+                blockedEvents: this.blocked,
+                verdict: this.blocked > 0 ? "blocked" : "unknown",
+                note: "onAutoplayBlocked olayının gelmemesi, otomatik oynatmanın engellenmediğini kanıtlamaz. Sayaç son “Temizle”den beri gelenleri sayar.",
+              },
+              // R8: every command with its reason, what YouTube said about autoplay and when the page was away
+              // (a start or a seek over that measures no player); the rows list only what came within their 15 s.
+              // ms: this phone's own clock, for the time between two entries (srv is set anew now and then)
+              log: this.steps
+                .filter((s) => isCallStep(s.what) || EVENT_NAMES.has(s.what))
+                .map((s) => ({
+                  ms: Math.round(s.mono),
+                  srv: Math.round(s.srv),
+                  what: s.what,
+                  t: s.t,
+                  cur: s.cur,
+                  room: s.room,
+                  ...(s.why ? { why: s.why } : {}),
+                })),
+              // how many of the oldest steps (commands, states, events) no longer fitted: 0: the log is complete
+              stepsDropped: this.dropped,
             },
           }
         : {}),
@@ -611,12 +680,38 @@ export class DebugLog {
     }
     const start = r.anchor - EPS_MS;
     const out: DebugStep[] = [];
+    let n = 0; // R8: what is neither a command nor a state takes no place from them
     for (const s of this.steps) {
       if (s.mono < start || s.mono >= end) continue;
-      out.push({ dt: round(s.mono - r.anchor), srv: Math.round(s.srv), what: s.what, t: s.t, cur: s.cur, room: s.room });
-      if (out.length >= MAX_ROW_STEPS) break;
+      if (!EVENT_NAMES.has(s.what)) n++;
+      out.push({
+        dt: round(s.mono - r.anchor),
+        srv: Math.round(s.srv),
+        what: s.what,
+        t: s.t,
+        cur: s.cur,
+        room: s.room,
+        ...(s.why ? { why: s.why } : {}),
+      });
+      if (n >= MAX_ROW_STEPS) break;
     }
     return out;
+  }
+
+  private step(s: StepState): void {
+    this.steps.push(s);
+    const over = this.steps.length - MAX_STEPS;
+    if (over <= 0) return;
+    this.steps.splice(0, over);
+    this.dropped += over;
+  }
+
+  /** The page went to the background or came back (R8: recorded in ?sync=v2 only). */
+  onPage(hidden: boolean): void {
+    const e = this.probe();
+    if (!e?.v2) return;
+    this.step({ mono: this.mono(), srv: this.srv(), what: hidden ? HIDDEN : VISIBLE, t: null, cur: r3(e.vt), room: r3(e.room) });
+    this.changed();
   }
 
   onTrace = (e: TraceEvent): void => {
@@ -660,16 +755,17 @@ export class DebugLog {
         ...(live && this.leads.has(e.eventId) ? { lead: this.leads.get(e.eventId) } : {}),
       });
       this.report(this.rows[this.rows.length - 1]);
-    } else if (e.type === "call" || e.type === "state") {
-      this.steps.push({
+    } else if (e.type === "call" || e.type === "state" || e.type === "blocked") {
+      if (e.type === "blocked") this.blocked++;
+      this.step({
         mono: e.mono,
         srv: this.srv(),
-        what: e.type === "call" ? CALL_NAME[e.cmd] : stateName(e.state),
+        what: e.type === "call" ? CALL_NAME[e.cmd] : e.type === "state" ? stateName(e.state) : BLOCKED,
         t: e.type === "call" ? r3(e.t) : null,
         cur: r3(e.cur),
         room: r3(e.room),
+        ...(e.type === "call" && e.why ? { why: e.why } : {}),
       });
-      if (this.steps.length > MAX_STEPS) this.steps.splice(0, this.steps.length - MAX_STEPS);
     } else {
       const r = this.row(e.eventId);
       if (!r) return;

@@ -41,6 +41,8 @@ export interface YTNamespace {
         onReady?: (e: { target: YTPlayer }) => void;
         onStateChange?: (e: { data: number; target: YTPlayer }) => void;
         onError?: (e: { data: number; target: YTPlayer }) => void;
+        /** the browser blocked autoplay or scripted playback (in the IFrame API since November 2023) */
+        onAutoplayBlocked?: (e: { target: YTPlayer }) => void;
       };
     },
   ) => YTPlayer;
@@ -146,6 +148,9 @@ export function createYouTubeAdapter(player: YTPlayer, initialId: string | null)
       const v = safe(() => player.getCurrentTime(), 0);
       return Number.isFinite(v) ? v : 0;
     },
+    timeKnown() {
+      return Number.isFinite(safe(() => player.getCurrentTime(), Number.NaN));
+    },
     duration() {
       const v = safe(() => player.getDuration(), 0);
       return Number.isFinite(v) ? v : 0;
@@ -203,6 +208,8 @@ export function youtubeFactory(YT: YTNamespace): MediaPlayerFactory {
             if (adapter) events.onStateChange(e.data);
           },
           onError: (e) => events.onError(describePlayerError(e.data)),
+          // the default mode does not ask for it, so its options stay exactly as they were
+          ...(events.onAutoplayBlocked ? { onAutoplayBlocked: () => events.onAutoplayBlocked?.() } : {}),
         },
       });
       adapter = createYouTubeAdapter(player, first ?? null);

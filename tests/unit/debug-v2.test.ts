@@ -283,12 +283,12 @@ describe("ping answers and messages in v2", () => {
     // (the player is ready but has no video yet: pos as before)
     const pos = { vt: 0, st: PS.UNSTARTED, vid: null, ev: null, drift: null };
     expect(a.sent).toEqual([
-      { t: "pong", id: "q1", to: "dev-b", tab: "deva", slot: "yigit", p4: false, sync: "v2", ver: 3, build: "abc1234", pos },
+      { t: "pong", id: "q1", to: "dev-b", tab: "deva", slot: "yigit", p4: false, sync: "v2", ver: 4, build: "abc1234", pos },
     ]);
     // a build that does not know its commit sends ""
     const b = w.phone("dev-c", "zumra", V2);
     b.debug.onMessage({ t: "ping", id: "q2", from: "dev-b" });
-    expect(b.sent[0]).toMatchObject({ sync: "v2", ver: 3, build: "" });
+    expect(b.sent[0]).toMatchObject({ sync: "v2", ver: 4, build: "" });
   });
 
   it("a default phone answers exactly as before, whatever its build", () => {
@@ -369,8 +369,8 @@ describe("the two phones' modes compared", () => {
     const same = pair({ ...V2, build: "abc1234" }, { ...V2, build: "abc1234" });
     pingBoth(same.w, same.a, same.b);
     expect(same.a.debug.getSnapshot().sync).toEqual({
-      mine: { mode: "v2", ver: 3, build: "abc1234" },
-      partner: { mode: "v2", ver: 3, build: "abc1234" },
+      mine: { mode: "v2", ver: 4, build: "abc1234" },
+      partner: { mode: "v2", ver: 4, build: "abc1234" },
       mismatch: [],
     });
     expect(same.b.debug.getSnapshot().sync.mismatch).toEqual([]);
@@ -383,16 +383,16 @@ describe("the two phones' modes compared", () => {
 
   it("v2 against the default start: both phones see it", () => {
     const { w, a, b } = pair({ ...V2, build: "abc1234" }, { build: "abc1234" });
-    expect(a.debug.getSnapshot().sync).toEqual({ mine: { mode: "v2", ver: 3, build: "abc1234" }, partner: null, mismatch: [] });
+    expect(a.debug.getSnapshot().sync).toEqual({ mine: { mode: "v2", ver: 4, build: "abc1234" }, partner: null, mismatch: [] });
     pingBoth(w, a, b);
     expect(a.debug.getSnapshot().sync).toEqual({
-      mine: { mode: "v2", ver: 3, build: "abc1234" },
+      mine: { mode: "v2", ver: 4, build: "abc1234" },
       partner: { mode: "p4", ver: null, build: null },
       mismatch: ["mode"],
     });
     expect(b.debug.getSnapshot().sync).toEqual({
       mine: { mode: "p4", ver: null, build: null },
-      partner: { mode: "v2", ver: 3, build: "abc1234" },
+      partner: { mode: "v2", ver: 4, build: "abc1234" },
       mismatch: ["mode"],
     });
     // the default phone still answers in the old shape
@@ -519,9 +519,9 @@ describe("two phones in v2", () => {
       sync: "v2",
       build: "abc1234",
       v2: {
-        version: 3,
+        version: 4,
         thresholdMs: 300,
-        leadsMs: { cold: 800, resume: 250, resumeSeek: 750 },
+        leadsMs: { cold: 1300, resume: 250, resumeSeek: 750 },
         samples: { cold: 0, resume: 1, resumeSeek: 0 },
         last: { by: "own", kind: "resume", seekTo: null, missMs: null, leadMs: 250 },
       },
@@ -530,7 +530,7 @@ describe("two phones in v2", () => {
     });
     // the default phone's JSON shows only what the other phone runs
     const jb = b.debug.toJSON();
-    expect(jb).toMatchObject({ partnerSync: { mode: "v2", ver: 3, build: "abc1234" }, syncMismatch: ["mode"] });
+    expect(jb).toMatchObject({ partnerSync: { mode: "v2", ver: 4, build: "abc1234" }, syncMismatch: ["mode"] });
     expect("sync" in jb || "v2" in jb || "build" in jb).toBe(false);
   });
 });
@@ -616,8 +616,8 @@ describe("two phones in v2: the start after a seek (R1, R3)", () => {
     // the JSON: every start with its class, playVideo -> PLAYING, the seek before it and the pool it taught
     const ja = a.debug.toJSON();
     expect(ja.v2).toMatchObject({
-      version: 3,
-      leadsMs: { cold: 800, resume: 250, resumeSeek: 750, afterSeek: 875 },
+      version: 4,
+      leadsMs: { cold: 1300, resume: 250, resumeSeek: 750, afterSeek: 875 },
       samples: { cold: 0, resume: 1, resumeSeek: 0, afterSeek: 2 },
       window: {
         ms: 1050,
@@ -636,6 +636,7 @@ describe("two phones in v2: the start after a seek (R1, R3)", () => {
       "by",
       "eventId",
       "kind",
+      "from",
       "seekTo",
       "lastSeek",
       "windowMs",
@@ -645,6 +646,7 @@ describe("two phones in v2: the start after a seek (R1, R3)", () => {
       "slow",
       "pool",
       "end",
+      "blockedMs",
       "sender",
       "lateMs",
       "offMs",
@@ -658,6 +660,7 @@ describe("two phones in v2: the start after a seek (R1, R3)", () => {
       by: "own",
       eventId: expect.any(String),
       kind: "resume",
+      from: { state: "PAUSED", t: 40 },
       seekTo: null,
       lastSeek: { type: "app", by: "yigit", sinceMs: 2000, distS: 33 },
       windowMs: 0,
@@ -667,6 +670,7 @@ describe("two phones in v2: the start after a seek (R1, R3)", () => {
       slow: false,
       pool: "resume",
       end: "playing",
+      blockedMs: null,
       sender: null,
       lateMs: 0,
       offMs: 0,
@@ -1030,7 +1034,7 @@ describe("two phones in v2: one start, whatever each has learned (R5)", () => {
     for (const { yigit, zumra } of cases) {
       const plain = room(yigit, zumra);
       const expected = seekAndPlay(plain, noNote);
-      for (const ver of [2, 4]) {
+      for (const ver of [3, 5]) {
         const r = room(yigit, zumra);
         expect(seekAndPlay(r, other(ver)), JSON.stringify({ yigit, zumra, ver })).toEqual(expected);
         expect(r.b.player.log).toEqual(plain.b.player.log);
@@ -1042,7 +1046,7 @@ describe("two phones in v2: one start, whatever each has learned (R5)", () => {
     r.b.debug.ping();
     const id = (r.b.sent.at(-1) as Extract<DebugMessage, { t: "ping" }>).id;
     r.b.debug.onMessage({ t: "pong", id, to: "dev-b", tab: "deva", slot: "yigit", p4: false, sync: "v2", ver: 2, build: "" });
-    expect(r.b.debug.getSnapshot().sync).toMatchObject({ mine: { ver: 3 }, partner: { mode: "v2", ver: 2 }, mismatch: ["version"] });
+    expect(r.b.debug.getSnapshot().sync).toMatchObject({ mine: { ver: 4 }, partner: { mode: "v2", ver: 2 }, mismatch: ["version"] });
   });
 
   it("the JSON shows it on both phones: what was told, how late the sender really began, how far off this phone was", () => {

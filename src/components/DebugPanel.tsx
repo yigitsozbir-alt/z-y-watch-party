@@ -12,6 +12,7 @@ import {
   type SyncMismatch,
 } from "@/lib/debug/measure";
 import type {
+  CallReason,
   EngineDebugInfo,
   SeekInfo,
   SeekType,
@@ -62,6 +63,37 @@ const WHY: Record<"states" | "video" | "event" | "jump", string> = {
   jump: "bu oynatıcı ölçüm sırasında atladı veya takıldı",
 };
 
+/** R8 (?sync=v2): what made the engine give a command ... */
+const CAUSE: Record<string, string> = {
+  own: "bu telefonun düğmesi",
+  tap: "dokunma",
+  room: "gelen oda durumu",
+  attach: "yeni oynatıcı",
+  return: "sayfaya dönüş",
+  tick: "düzenli kontrol",
+  player: "YouTube olayı",
+};
+
+/** ... and what for */
+const AIM: Record<string, string> = {
+  load: "odanın videosu",
+  place: "başlangıç konumu",
+  start: "başlatma",
+  seek: "konum değişikliği",
+  follow: "odanın zamanına geçiş",
+  stop: "oda durdu",
+  stand: "duran videonun konumu",
+  retry: "başlamadı, yeniden deneme",
+  drift: "sapma düzeltmesi",
+  align: "ortak başlatmaya hizalama",
+  rejoin: "odaya yeniden katılma",
+};
+
+function reasonText(why: CallReason): string {
+  const [cause, aim] = why.split(":");
+  return `${CAUSE[cause] ?? cause}, ${AIM[aim] ?? aim}`;
+}
+
 /** One player command or state, with where the player and the room's timeline were. */
 function Step({ s }: { s: DebugStep }) {
   const call = isCallStep(s.what);
@@ -69,7 +101,7 @@ function Step({ s }: { s: DebugStep }) {
   const at = s.t ?? s.cur;
   const delta = at !== null && s.room !== null ? (at - s.room) * 1000 : null;
   return (
-    <li data-step={s.what} data-dt={s.dt} data-t={s.t ?? ""} data-cur={s.cur ?? ""} data-room={s.room ?? ""}>
+    <li data-step={s.what} data-dt={s.dt} data-t={s.t ?? ""} data-cur={s.cur ?? ""} data-room={s.room ?? ""} data-why={s.why}>
       <span className="text-dusk">+{Math.round(s.dt)} ms</span>{" "}
       <span className={call ? "text-wine-200" : "font-semibold text-ivory"}>
         {s.what}
@@ -78,6 +110,7 @@ function Step({ s }: { s: DebugStep }) {
       {s.cur !== null && <> · {call && s.t !== null ? "önce" : "konum"} {sec(s.cur)}</>}
       {s.room !== null && <> · oda {sec(s.room)}</>}
       {delta !== null && <> · Δ {signedMs(delta)}</>}
+      {s.why && <> · neden: {reasonText(s.why)}</>}
     </li>
   );
 }
@@ -158,14 +191,19 @@ const START_END: Record<StartEnd, string> = {
 /** What the last start did: H1 for our own Play, H2's prediction for the room's play. */
 function lastStartText(d: StartDecision, threshold: number): string {
   if (d.by === "own") {
+    const none = d.kind === "cold" ? "video zaten en başında, seek yok" : "seek yok";
     return `bu telefonun Oynat'ı · ${START_KIND[d.kind]} · odanın zamanı ${ms(d.lead * 1000)} ileri başlatıldı · ${
-      d.seekTo === null ? "seek yok" : `seekTo(${sec(d.seekTo)})`
+      d.seekTo === null ? none : `seekTo(${sec(d.seekTo)})`
     }`;
+  }
+  const limit = ms(threshold * 1000);
+  // R6: a cued player that stands at the beginning
+  if (d.kind === "cold" && d.seekTo === null) {
+    return `karşıdan gelen · ${START_KIND[d.kind]} · video zaten en başında, tahmini fark ${signedMs(d.miss === null ? null : d.miss * 1000)} ≤ ${limit} → seek yok`;
   }
   if (d.kind === "cold" || d.miss === null) {
     return `karşıdan gelen · ${START_KIND[d.kind]} · seekTo(${sec(d.seekTo)}), ${ms(d.lead * 1000)} sonrasına`;
   }
-  const limit = ms(threshold * 1000);
   // R1: soon after a seek the prediction assumed the slower start after a seek
   const as = d.kind === "afterSeek" ? " (seek sonrası)" : "";
   return d.seekTo === null
@@ -181,7 +219,8 @@ function seekText(k: SeekInfo): string {
 /** R3: what the newest start measured and taught */
 function startText(r: StartRecord, threshold: number): string {
   const parts = [`${r.by === "own" ? "bu telefon" : "karşıdan gelen"} · ${START_KIND[r.kind]}`];
-  parts.push(r.seek ? `son seek: ${SEEK_TYPE[r.seek.type]}, ${ms(r.seek.sinceMs)} önce` : "öncesinde seek yok");
+  parts.push(r.seekTo === null ? "kendi seek'i yok" : `seekTo(${sec(r.seekTo)}) ile`);
+  parts.push(r.seek ? `son seek: ${SEEK_TYPE[r.seek.type]}, ${ms(r.seek.sinceMs)} önce` : "öncesinde kullanıcı seek'i yok");
   if (r.end === null) parts.push("bekleniyor");
   else if (r.end !== "playing") parts.push(`öğretmedi: ${START_END[r.end]} önce geldi`);
   else {
@@ -240,6 +279,8 @@ function V2Info({ snap, e, v }: { snap: DebugSnapshot; e: EngineDebugInfo; v: Sy
   const start = v.starts.at(-1) ?? null;
   const ownPlay = v.starts.find((r) => r.by === "own" && r.eventId === start?.eventId && r !== start);
   const slowObs = v.window.obs.filter((o) => o.slow).length;
+  const blocks = snap.blocked ?? 0;
+  const blockedMs = start?.blocked ?? null;
   return (
     <div className="space-y-0.5 tabular-nums" data-testid="debug-engine">
       <p>
@@ -266,9 +307,11 @@ function V2Info({ snap, e, v }: { snap: DebugSnapshot; e: EngineDebugInfo; v: Sy
         data-samples={`${v.samples.cold},${v.samples.resume},${v.samples.resumeSeek}`}
         data-after-seek={Math.round(v.leads.afterSeek * 1000)}
         data-samples-after-seek={v.samples.afterSeek}
+        data-held={v.held}
       >
         Öğrenilen başlama: soğuk {ms(v.leads.cold * 1000)} ({v.samples.cold}) · seek&apos;siz {ms(v.leads.resume * 1000)} (
-        {v.samples.resume}) · seek&apos;li {ms(v.leads.resumeSeek * 1000)} ({v.samples.resumeSeek}) · seek sonrası{" "}
+        {v.samples.resume}
+        {v.held > 0 ? `, ${v.held} aşırı yavaş: henüz sayılmıyor` : ""}) · seek&apos;li {ms(v.leads.resumeSeek * 1000)} ({v.samples.resumeSeek}) · seek sonrası{" "}
         {ms(v.leads.afterSeek * 1000)} ({v.samples.afterSeek}) · seekLead {ms(e.seekLead * 1000)}
       </p>
       <p
@@ -316,6 +359,12 @@ function V2Info({ snap, e, v }: { snap: DebugSnapshot; e: EngineDebugInfo; v: Sy
       >
         Ortak başlatma: {start && !v.current ? "(önceki başlatma) " : ""}
         {start ? togetherText(start, ownPlay, v.threshold) : "—"} · hizalama: {v.aligns}, payı {ms(v.alignLead * 1000)}
+      </p>
+      <p data-testid="debug-v2-autoplay" data-blocks={blocks} data-blocked-ms={blockedMs === null ? "" : Math.round(blockedMs)}>
+        Otomatik oynatma engeli (onAutoplayBlocked):{" "}
+        {blocks > 0
+          ? `${blocks} kez bildirildi${blockedMs === null ? "" : `, ${v.current ? "son" : "önceki"} başlatmada playVideo'dan ${ms(blockedMs)} sonra`}`
+          : "bildirilmedi; bu, engellenmediğini kanıtlamaz"}
       </p>
       <DriftLine e={e} />
     </div>
@@ -549,13 +598,22 @@ export default function DebugPanel({ debug }: { debug: DebugLog }) {
         <p className="text-[0.65rem] leading-snug text-dusk">
           v2 (?sync=v2, deneme): Oynat&apos;a basan telefon duraklatılmış videoda seek yapmaz, odanın zamanını kendi
           öğrendiği başlama süresi kadar ileri başlatır ve başlatma türünü, süresini karşı telefona bildirir. Karşı telefon
-          seek gerekip gerekmediğine kendi öğrendiğiyle değil, bu bilgiyle karar verir: tahmini fark{" "}
+          seek gerekip gerekmediğine kendi öğrendiğiyle değil, bu bilgiyle karar verir (ilk başlatmada, iki telefon da
+          kendi süresini ölçtüyse kendi süresiyle): tahmini fark{" "}
           {ms(snap.engine.v2.threshold * 1000)}&apos;yi aşarsa seek yapar (yerini kendi süresiyle de hesaplayabilir).
           Gönderen, videosu düzenli oynayınca nereden başlamış olduğunu ölçer ve bir kez daha bildirir (1 saniyeden geç
           kaldıysa önce kendi sapma düzeltmesi çalışır, ölçüm ondan sonradır); karşı telefon bunu onaylar, ondan{" "}
           {ms(snap.engine.v2.threshold * 1000)}&apos;den uzaksa bir kez hizalanır. Soğuk, seek&apos;siz, seek&apos;li ve
-          seek sonrası başlama süreleri ayrı ayrı, son 5 ölçümün ortancasıyla öğrenilir. Sapma düzeltmesi ve duraklatılmış
-          hizalama değişmedi.
+          seek sonrası başlama süreleri ayrı ayrı, son 5 ölçümün ortancasıyla öğrenilir; aşırı yavaş bir seek&apos;siz
+          başlama, üç ölçüm olana kadar sayılmaz. Soğuk başlamanın ilk değeri ({ms(snap.engine.v2.prior.cold * 1000)}) bir
+          denemedir ve yalnızca bir videonun ilk başlatması içindir; daha önce başlatılmış videoda ölçüm olana kadar{" "}
+          {ms(snap.engine.v2.prior.coldAgain * 1000)} kullanılır. Oynatıcı videonun en başında durduğunu kendisi bildiriyorsa ve oradan başlayınca tahmini fark{" "}
+          {ms(snap.engine.v2.threshold * 1000)}&apos;yi aşmıyorsa ilk başlatma seek&apos;siz yapılır; başka bir konumda
+          açılan video önce oraya götürülür. İlk yüklemesi sapma sınırını aşan video, görüntü gelir gelmez odanın
+          konumuna alınır; karşı telefon sınırı az aşarsa, düzeltmeden önce gönderenin ölçümünü bir kontrol (250 ms) daha
+          bekler. Adımlardaki “neden”, komutu neyin ve ne için verdirdiğidir;
+          onAutoplayBlocked YouTube&apos;un “tarayıcı oynatmayı engelledi” olayı, PAGE_HIDDEN ve PAGE_VISIBLE sayfadan
+          ayrılma ve sayfaya dönmedir. Duraklatılmış hizalama değişmedi.
         </p>
       )}
     </section>
