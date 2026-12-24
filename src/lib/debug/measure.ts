@@ -291,6 +291,9 @@ export function parseDebugMessage(p: unknown): DebugMessage | null {
 }
 
 const round = (x: number) => Math.round(x * 10) / 10;
+const r1 = (x: number | null) => (x === null ? null : round(x));
+/** a share (0..1), fine enough for one second of a long film */
+const share = (x: number | null) => (x === null ? null : Math.round(x * 1e5) / 1e5);
 /** seconds to the millisecond */
 const r3 = (x: number | null) => (x === null || !Number.isFinite(x) ? null : Math.round(x * 1000) / 1000);
 
@@ -555,6 +558,8 @@ export class DebugLog {
               samples: { ...v2.samples },
               // R7: resume samples so slow that they do not count until there are three
               held: v2.held,
+              // a start from the end of the video is learned apart from the cold ones (priorsMs.coldAgain until a sample counts)
+              replay: { leadMs: round(v2.replay.lead * 1000), samples: v2.replay.samples, held: v2.replay.held },
               last: v2.last
                 ? {
                     by: v2.last.by,
@@ -583,22 +588,49 @@ export class DebugLog {
                 windowMs: round(r.windowMs),
                 leadMs: round(r.lead * 1000),
                 resumeMs: round(r.resume * 1000),
-                playingMs: r.ms === null ? null : round(r.ms),
+                // the start's (first) playVideo -> PLAYING, also where it was given again on the way: its end stays
+                // "retry" and it teaches nothing; retriesMs: when it was given again, from the same moment
+                playingMs: r1(r.ms ?? r.shown),
+                retriesMs: r.retries.map(round),
                 slow: r.slow,
                 pool: r.pool,
+                // why a start that did show PLAYING taught nothing (StartSkip); null: it did teach, or did not show it (see end)
+                notLearned: r.skipped,
+                // only there for a start from the end of the video: playVideo -> when it really played, which is what
+                // it teaches (YouTube says PLAYING, playingMs, long before); null: not measured
+                ...(r.settled === undefined ? {} : { settledMs: r1(r.settled) }),
                 end: r.end,
                 blockedMs: r.blocked === null ? null : round(r.blocked),
                 // R5: the sender's start as it was told here; how much later than planned the sender (own: this
                 // phone) was when it could be measured (+ later); how far this phone was from that start once both
                 // went by it (+ ahead), whether it was moved, how long that stopped it and how far off it was then;
                 // own: whether the other phone has said that it goes by it
-                sender: r.sender ? { kind: r.sender.kind, leadMs: round(r.sender.lead), learned: r.sender.learned } : null,
+                sender: r.sender
+                  ? {
+                      kind: r.sender.kind,
+                      leadMs: round(r.sender.lead),
+                      learned: r.sender.learned,
+                      // its player stood at the end of the video
+                      ...(r.sender.replay ? { replay: true } : {}),
+                    }
+                  : null,
                 lateMs: r.late === null ? null : round(r.late),
                 offMs: r.off === null ? null : round(r.off * 1000),
                 aligned: r.aligned,
                 stopMs: r.stop === null ? null : round(r.stop),
                 leftMs: r.left === null ? null : round(r.left * 1000),
                 agreed: r.agreed,
+                // read at playVideo, at every check (tick) of the engine until PLAYING (none while the page was hidden,
+                // nor after ten seconds), and then: when (ms since that playVideo), getVideoLoadedFraction() then, and
+                // how much later than planned the check ran, at least. null: the player gave no number; no check took
+                // this reading, or its planned time is not known. The reading at a time of retriesMs was taken just
+                // before that further playVideo. At the video's beginning YouTube says 0 until it plays, whatever is
+                // loaded (so measured on a computer)
+                progress: r.readings.map((x) => ({
+                  atMs: round(x.ms),
+                  loadedFraction: share(x.loaded),
+                  tickDelayMs: r1(x.tickDelay),
+                })),
               })),
               // R5: whether the newest of them is the start this phone is in now (one made by the tick has no record);
               // how often this phone was moved to the measured start, and how far ahead that aims now

@@ -15,7 +15,7 @@ import type {
   Reaction,
   RoomTransport,
 } from "@/lib/room/types";
-import { SyncEngine, isNewer, type EngineDebugInfo, type EngineSnapshot, type PlaybackState } from "@/lib/sync/engine";
+import { SyncEngine, TICK_MS, isNewer, type EngineDebugInfo, type EngineSnapshot, type PlaybackState } from "@/lib/sync/engine";
 
 export const REACTIONS = ["❤️", "😍", "🥰", "😂", "😮", "😢", "🔥", "👏"] as const;
 const REACTION_SET = new Set<string>(REACTIONS);
@@ -232,7 +232,7 @@ export function useRoom(backend: Backend, member: Member) {
       onDebug: (p) => debug?.onMessage(p),
     });
 
-    const tick = setInterval(() => eng.tick(), 250);
+    const tick = setInterval(() => eng.tick(), TICK_MS);
     const poll = setInterval(() => {
       if (document.visibilityState === "visible") void refreshFromDb();
     }, 15000);

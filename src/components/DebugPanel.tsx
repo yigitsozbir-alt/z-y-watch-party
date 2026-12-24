@@ -20,6 +20,8 @@ import type {
   StartEnd,
   StartKind,
   StartRecord,
+  StartPool,
+  StartSkip,
   SyncV2Info,
 } from "@/lib/sync/engine";
 
@@ -174,6 +176,11 @@ const START_KIND: Record<StartKind, string> = {
   afterSeek: "seek sonrası devam",
 };
 
+/** the pool a start taught: its kind's, or that of a start from the end of the video */
+const START_POOL: Record<StartPool, string> = { ...START_KIND, replay: "sondan yeniden başlatma" };
+/** a start by its kind, and one from the end of the video as such */
+const startName = (r: StartRecord) => (r.settled === undefined ? START_KIND[r.kind] : START_POOL.replay);
+
 const SEEK_TYPE: Record<SeekType, string> = { app: "uygulama", youtube: "YouTube kontrolü", room: "karşı telefon" };
 
 const START_END: Record<StartEnd, string> = {
@@ -186,6 +193,17 @@ const START_END: Record<StartEnd, string> = {
   load: "yeni video",
   detach: "oynatıcı yenilendi",
   restart: "yeni başlatma",
+};
+
+/** why a start that did show PLAYING taught nothing ("retry": the panel names such a start by its end, above) */
+const START_SKIP: Record<StartSkip, string> = {
+  hidden: "bu sırada sayfa gizliydi",
+  retry: "yeniden denendi",
+  refused: "tarayıcı başlatmayı reddetmişti, süre kullanıcının dokunuşunu bekledi",
+  oldVideo: "YouTube henüz önceki videonun sonundaydı",
+  unsettled: "sondan yeniden başlatma, düzenli oynadığı henüz görülmedi",
+  earlierLoad: "videonun yüklenmesi daha önce başlamıştı",
+  implausible: "makul değil",
 };
 
 /** What the last start did: H1 for our own Play, H2's prediction for the room's play. */
@@ -218,7 +236,7 @@ function seekText(k: SeekInfo): string {
 
 /** R3: what the newest start measured and taught */
 function startText(r: StartRecord, threshold: number): string {
-  const parts = [`${r.by === "own" ? "bu telefon" : "karşıdan gelen"} · ${START_KIND[r.kind]}`];
+  const parts = [`${r.by === "own" ? "bu telefon" : "karşıdan gelen"} · ${startName(r)}`];
   parts.push(r.seekTo === null ? "kendi seek'i yok" : `seekTo(${sec(r.seekTo)}) ile`);
   parts.push(r.seek ? `son seek: ${SEEK_TYPE[r.seek.type]}, ${ms(r.seek.sinceMs)} önce` : "öncesinde kullanıcı seek'i yok");
   if (r.end === null) parts.push("bekleniyor");
@@ -228,7 +246,8 @@ function startText(r: StartRecord, threshold: number): string {
     if (r.slow !== null) {
       parts.push(r.slow ? `yavaş: ${ms(r.resume * 1000)} devam süresini ${ms(threshold * 1000)}'den fazla aştı` : "devam kadar hızlı");
     }
-    parts.push(r.pool ? `havuz: ${START_KIND[r.pool]}` : "öğretmedi: makul değil");
+    if (r.settled != null) parts.push(`gerçekten oynaması ${ms(r.settled)}`);
+    parts.push(r.pool ? `havuz: ${START_POOL[r.pool]}` : `öğretmedi: ${START_SKIP[r.skipped ?? "implausible"]}`);
   }
   return parts.join(" · ");
 }
@@ -242,7 +261,7 @@ function togetherText(r: StartRecord, ownPlay: StartRecord | undefined, threshol
   const parts: string[] = [];
   let to = "ondan"; // what this phone was compared with: the sender where it was measured
   if (r.by === "own") {
-    parts.push(`karşı telefona bildirildi: ${START_KIND[r.kind]}, ${ms(r.lead * 1000)}`);
+    parts.push(`karşı telefona bildirildi: ${startName(r)}, ${ms(r.lead * 1000)}`);
     if (late === null) parts.push("başlangıç ölçülmedi");
     else {
       parts.push(`ölçüldüğünde plana göre ${late}, o da bildirildi`);
@@ -259,7 +278,8 @@ function togetherText(r: StartRecord, ownPlay: StartRecord | undefined, threshol
   } else if (r.sender.kind === null) {
     parts.push("gönderenin oynatıcısı zaten oynuyordu (ör. YouTube kontrolünden)");
   } else {
-    parts.push(`gönderenin başlatması: ${START_KIND[r.sender.kind]}, ${ms(r.sender.lead)} (${r.sender.learned ? "ölçümü" : "ilk değer"})`);
+    const kind = r.sender.replay ? START_POOL.replay : START_KIND[r.sender.kind];
+    parts.push(`gönderenin başlatması: ${kind}, ${ms(r.sender.lead)} (${r.sender.learned ? "ölçümü" : "ilk değer"})`);
   }
   if (late === null || r.off === null) {
     if (r.sender) parts.push("gönderenin ölçümüyle karşılaştırılmadı");
@@ -308,11 +328,15 @@ function V2Info({ snap, e, v }: { snap: DebugSnapshot; e: EngineDebugInfo; v: Sy
         data-after-seek={Math.round(v.leads.afterSeek * 1000)}
         data-samples-after-seek={v.samples.afterSeek}
         data-held={v.held}
+        data-replay={Math.round(v.replay.lead * 1000)}
+        data-samples-replay={v.replay.samples}
       >
         Öğrenilen başlama: soğuk {ms(v.leads.cold * 1000)} ({v.samples.cold}) · seek&apos;siz {ms(v.leads.resume * 1000)} (
         {v.samples.resume}
         {v.held > 0 ? `, ${v.held} aşırı yavaş: henüz sayılmıyor` : ""}) · seek&apos;li {ms(v.leads.resumeSeek * 1000)} ({v.samples.resumeSeek}) · seek sonrası{" "}
-        {ms(v.leads.afterSeek * 1000)} ({v.samples.afterSeek}) · seekLead {ms(e.seekLead * 1000)}
+        {ms(v.leads.afterSeek * 1000)} ({v.samples.afterSeek}) · sondan yeniden {ms(v.replay.lead * 1000)} (
+        {v.replay.samples}
+        {v.replay.held > 0 ? `, ${v.replay.held} aşırı yavaş: henüz sayılmıyor` : ""}) · seekLead {ms(e.seekLead * 1000)}
       </p>
       <p
         data-testid="debug-v2-window"
@@ -607,7 +631,9 @@ export default function DebugPanel({ debug }: { debug: DebugLog }) {
           seek sonrası başlama süreleri ayrı ayrı, son 5 ölçümün ortancasıyla öğrenilir; aşırı yavaş bir seek&apos;siz
           başlama, üç ölçüm olana kadar sayılmaz. Soğuk başlamanın ilk değeri ({ms(snap.engine.v2.prior.cold * 1000)}) bir
           denemedir ve yalnızca bir videonun ilk başlatması içindir; daha önce başlatılmış videoda ölçüm olana kadar{" "}
-          {ms(snap.engine.v2.prior.coldAgain * 1000)} kullanılır. Oynatıcı videonun en başında durduğunu kendisi bildiriyorsa ve oradan başlayınca tahmini fark{" "}
+          {ms(snap.engine.v2.prior.coldAgain * 1000)} kullanılır. Sonuna kadar oynamış videonun yeniden başlatılması ayrı
+          öğrenilir (ölçüm olana kadar {ms(snap.engine.v2.prior.coldAgain * 1000)}) ve YouTube&apos;un ilk PLAYING&apos;iyle değil,
+          düzenli oynamaya başladığı anla ölçülür. Oynatıcı videonun en başında durduğunu kendisi bildiriyorsa ve oradan başlayınca tahmini fark{" "}
           {ms(snap.engine.v2.threshold * 1000)}&apos;yi aşmıyorsa ilk başlatma seek&apos;siz yapılır; başka bir konumda
           açılan video önce oraya götürülür. İlk yüklemesi sapma sınırını aşan video, görüntü gelir gelmez odanın
           konumuna alınır; karşı telefon sınırı az aşarsa, düzeltmeden önce gönderenin ölçümünü bir kontrol (250 ms) daha

@@ -21,7 +21,22 @@
  *    UNSTARTED after 300 ms and reports onAutoplayBlocked, or ("stuck") stays BUFFERING and
  *    says nothing: that was never seen, the engine must cope all the same,
  *  - an optional stall of the next resume (__zyFake.setStall, none by default): BUFFERING for
- *    that much longer, once, with no seek before it.
+ *    that much longer, once, with no seek before it,
+ *  - getVideoLoadedFraction(): 0 until the video has played, and again at its end; else the share
+ *    up to 20 s ahead,
+ *  - an optional quick second start (__zyFake.setAgain, off by default), as YouTube's player was
+ *    measured to make with an iPhone's user agent (on a computer, not checked on an iPhone): a
+ *    first load cut short (a pause, a refusal, the page hidden under it) is all there at the next
+ *    start, which takes only that long; further on in the video the loaded share says so, at its
+ *    beginning it stays 0. A video never started takes its whole first load, also after the page
+ *    was hidden. Hiding the page ends a load under way (UNSTARTED), and pauses what plays,
+ *  - an optional start from the end of the video as YouTube's player was measured to make it
+ *    (__zyFake.setReplay, off by default; on a computer, not checked on an iPhone): it says PLAYING
+ *    30 ms after the call, BUFFERING right after that, and PLAYING again only as it really plays,
+ *  - an optional moment after a cue in which it still answers for the video before, where that one
+ *    has ended (__zyFake.setStale, off by default), as YouTube's player was measured to do for 160 to
+ *    320 ms (on a computer, not checked on an iPhone): a play given then starts the old video again,
+ *    PLAYING and BUFFERING told, and is lost as the new one says CUED.
  * Clicking the fake player toggles playback like tapping YouTube's own controls.
  */
 
@@ -65,6 +80,12 @@ declare global {
       setFirstLoad(ms: number | null, refused?: "event" | "stuck"): void;
       /** ms by which the next resume takes longer, once */
       setStall(ms: number): void;
+      /** ms a start takes after a first load that was cut short; null (default): as long as the first, as before */
+      setAgain(ms: number | null): void;
+      /** ms after which a start from the end of the video really plays; null (default): as any other start, as before */
+      setReplay(ms: number | null): void;
+      /** ms for which it still answers for a video that has ended once another one is cued; null (default): none, as before */
+      setStale(ms: number | null): void;
       snapshot(): { state: number; time: number; videoId: string | null; unlocked: boolean };
     };
   }
@@ -90,13 +111,30 @@ class FakePlayer implements YTPlayer {
   private refused: "event" | "stuck" = "event";
   /** this video has not played yet */
   private fresh = false;
-  /** the first load under way (its number, 0: none): it ends in PLAYING unless a pause, a seek or another video came */
+  /** the first load, or the start from the end, under way (its number, 0: none): it ends in PLAYING unless a pause, a seek or another video came */
   private opening = 0;
   private openings = 0;
   /** performance.now() until which a start from a cue further on reports time 0 */
   private zeroUntil = 0;
   /** how much longer the next resume takes (ms) */
   private stall = 0;
+  /** what a start takes after a first load that was cut short (ms), null: off */
+  private again: number | null = null;
+  /** when a start from the end really plays (ms after the call), null: off */
+  private replay: number | null = null;
+  /** how long after a cue it still answers for a video that has ended (ms), null: off */
+  private stale: number | null = null;
+  /** that video's state while it does, and whether it was told to start again */
+  private gone: { st: number; again: boolean } | null = null;
+  /** the first load of this video has begun, whatever became of it */
+  private began = false;
+  /** some of this video is loaded, and the player says so */
+  private loaded = false;
+  private readonly onPage = () => {
+    if (this.again === null || document.visibilityState !== "hidden") return;
+    if (this.opening) this.later(10, () => this.pauseVideo());
+    else this.pauseVideo();
+  };
 
   constructor(
     target: HTMLElement,
@@ -121,6 +159,7 @@ class FakePlayer implements YTPlayer {
       this.fresh = true;
     }
     this.timer = setInterval(() => this.render(), 100);
+    document.addEventListener("visibilitychange", this.onPage);
     this.later(60, () => this.events.onReady?.({ target: this }));
     this.render();
   }
@@ -134,7 +173,10 @@ class FakePlayer implements YTPlayer {
   }
 
   private setState(state: number) {
-    if (state === S.PLAYING) this.since = performance.now();
+    if (state === S.PLAYING) {
+      this.since = performance.now();
+      this.loaded = true;
+    }
     this.st = state;
     this.fire(state);
   }
@@ -154,13 +196,44 @@ class FakePlayer implements YTPlayer {
     return inGesture;
   }
 
-  /** the real player's first load: `plain`: playVideo without a seek before it */
-  private open(plain: boolean) {
+  /** a start with steps of its own begins: they are dropped once `opening` is another one, or none */
+  private steps() {
     const n = (this.opening = ++this.openings);
-    const on = (ms: number, fn: () => void) =>
+    return (ms: number, fn: () => void) =>
       this.later(ms, () => {
         if (n === this.opening) fn();
       });
+  }
+
+  /** the real player's start from the end: it says PLAYING before it has loaded the beginning */
+  private fromEnd(ms: number) {
+    const on = this.steps();
+    if (this.base >= DURATION) this.base = 0;
+    const from = this.base;
+    on(30, () => this.setState(S.PLAYING));
+    on(45, () => {
+      this.base = from;
+      this.setState(S.BUFFERING);
+    });
+    on(Math.max(ms, 50), () => {
+      this.opening = 0;
+      this.setState(S.PLAYING);
+    });
+  }
+
+  /** the real player's first load: `plain`: playVideo without a seek before it */
+  private open(plain: boolean) {
+    const on = this.steps();
+    if (this.again !== null && this.began && this.canPlay()) {
+      on(this.again, () => {
+        this.opening = 0;
+        this.fresh = false;
+        this.setState(S.BUFFERING);
+        this.setState(S.PLAYING);
+      });
+      return;
+    }
+    this.began = true;
     this.setState(S.UNSTARTED);
     this.setState(S.BUFFERING);
     if (!this.canPlay()) {
@@ -185,10 +258,22 @@ class FakePlayer implements YTPlayer {
     });
   }
 
+  /** a play or a seek that a video which has ended still takes: it starts again, until the cue ends that */
+  private lost(): boolean {
+    const { gone } = this;
+    if (!gone) return false;
+    if (!gone.again)
+      this.later(30, () => {
+        for (const st of [S.PLAYING, S.BUFFERING]) if (this.gone === gone) this.fire((gone.st = st));
+      });
+    return (gone.again = true);
+  }
+
   private startPlaying() {
     if (!this.id) return;
     if (this.firstLoad !== null && this.fresh) return this.open(true);
     if (!this.canPlay()) return; // blocked: stays where it is, like iOS
+    if (this.replay !== null && this.st === S.ENDED) return this.fromEnd(this.replay);
     this.freeze();
     this.st = S.BUFFERING;
     this.fire(S.BUFFERING);
@@ -230,34 +315,44 @@ class FakePlayer implements YTPlayer {
     this.base = args.startSeconds ?? 0;
     this.loadedAt = 0;
     this.fresh = true;
+    this.began = this.loaded = false;
     this.opening = 0;
     this.setState(S.UNSTARTED);
     this.startPlaying();
   }
   cueVideoById(args: { videoId: string; startSeconds?: number }) {
+    const gone = (this.gone = this.stale !== null && this.st === S.ENDED ? { st: S.ENDED, again: false } : null);
     this.id = args.videoId;
     this.base = args.startSeconds ?? 0;
     this.loadedAt = 0;
     this.fresh = true;
+    this.began = this.loaded = false;
     this.opening = 0;
     this.st = S.CUED;
-    this.later(30, () => this.fire(S.CUED));
+    this.later(gone ? this.stale! : 30, () => {
+      this.gone = null;
+      this.fire(S.CUED);
+    });
   }
   playVideo() {
+    if (this.lost()) return;
     if (this.st === S.PLAYING || this.st === S.BUFFERING || this.opening) return;
     this.startPlaying();
   }
   pauseVideo() {
-    if (this.opening) {
+    if (this.opening && this.fresh) {
       this.opening = 0;
+      if (this.again !== null && this.base > 0) this.loaded = true;
       if (this.st !== S.UNSTARTED) this.setState(S.UNSTARTED);
       return;
     }
+    this.opening = 0;
     if (this.st !== S.PLAYING && this.st !== S.BUFFERING) return;
     this.freeze();
     this.setState(S.PAUSED);
   }
   seekTo(seconds: number) {
+    if (this.lost()) return;
     const wasPlaying = this.st === S.PLAYING || this.st === S.BUFFERING;
     const to = Math.max(0, Math.min(DURATION, seconds));
     if (this.firstLoad !== null && this.fresh) {
@@ -265,6 +360,7 @@ class FakePlayer implements YTPlayer {
       this.zeroUntil = 0;
       return this.open(false);
     }
+    this.opening = 0;
     if (this.loading() && to === this.base) return;
     const shown = this.getCurrentTime();
     this.base = to;
@@ -284,20 +380,25 @@ class FakePlayer implements YTPlayer {
     }
   }
   getCurrentTime() {
+    if (this.gone) return DURATION;
     if (this.fresh && performance.now() < this.zeroUntil) return 0;
     return this.loading() ? this.shown : this.time();
   }
   getDuration() {
     return this.id ? DURATION : 0;
   }
+  getVideoLoadedFraction() {
+    return this.loaded && this.st !== S.ENDED ? Math.min(1, (this.time() + 20) / DURATION) : 0;
+  }
   getPlayerState() {
-    return this.st;
+    return this.gone?.st ?? this.st;
   }
   getVideoData() {
     return { title: this.id ? `Test videosu ${this.id}` : "", video_id: this.id ?? "" };
   }
   destroy() {
     clearInterval(this.timer);
+    document.removeEventListener("visibilitychange", this.onPage);
     this.pending.forEach(clearTimeout);
     this.el.remove();
     if (window.__zyFake?.player === this) window.__zyFake.player = null;
@@ -326,6 +427,15 @@ class FakePlayer implements YTPlayer {
   setStall(ms: number) {
     if (Number.isFinite(ms) && ms >= 0) this.stall = ms;
   }
+  setAgain(ms: number | null) {
+    if (ms === null || (Number.isFinite(ms) && ms >= 0)) this.again = ms;
+  }
+  setReplay(ms: number | null) {
+    if (ms === null || (Number.isFinite(ms) && ms >= 0)) this.replay = ms;
+  }
+  setStale(ms: number | null) {
+    if (ms === null || (Number.isFinite(ms) && ms >= 0)) this.stale = ms;
+  }
   snapshot() {
     return { state: this.st, time: this.time(), videoId: this.id, unlocked: this.unlocked };
   }
@@ -349,6 +459,9 @@ export function installFakeYouTube(): void {
       setSeekBuffer: (ms) => window.__zyFake?.player?.setSeekBuffer(ms),
       setFirstLoad: (ms, refused) => window.__zyFake?.player?.setFirstLoad(ms, refused),
       setStall: (ms) => window.__zyFake?.player?.setStall(ms),
+      setAgain: (ms) => window.__zyFake?.player?.setAgain(ms),
+      setReplay: (ms) => window.__zyFake?.player?.setReplay(ms),
+      setStale: (ms) => window.__zyFake?.player?.setStale(ms),
       snapshot: () =>
         window.__zyFake?.player?.snapshot() ?? { state: -2, time: 0, videoId: null, unlocked: false },
     };

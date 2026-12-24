@@ -624,6 +624,13 @@ describe("R1: the start after a seek is learned apart", () => {
         stop: null,
         left: null,
         agreed: null,
+        retries: [],
+        shown: null,
+        skipped: null,
+        readings: [
+          { ms: 0, loaded: null, tickDelay: null },
+          { ms: 280, loaded: null, tickDelay: null },
+        ],
       },
     ]);
   });

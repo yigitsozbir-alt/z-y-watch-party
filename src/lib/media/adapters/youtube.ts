@@ -23,6 +23,8 @@ export interface YTPlayer {
   seekTo(seconds: number, allowSeekAhead: boolean): void;
   getCurrentTime(): number;
   getDuration(): number;
+  /** how much of the video is loaded (0..1), as its frame last reported it */
+  getVideoLoadedFraction?(): number;
   getPlayerState(): number;
   getVideoData?(): { title?: string; video_id?: string } | undefined;
   destroy(): void;
@@ -150,6 +152,10 @@ export function createYouTubeAdapter(player: YTPlayer, initialId: string | null)
     },
     timeKnown() {
       return Number.isFinite(safe(() => player.getCurrentTime(), Number.NaN));
+    },
+    loadedFraction() {
+      const v = safe(() => player.getVideoLoadedFraction?.(), undefined);
+      return typeof v === "number" && Number.isFinite(v) ? v : null;
     },
     duration() {
       const v = safe(() => player.getDuration(), 0);

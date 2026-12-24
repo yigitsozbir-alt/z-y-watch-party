@@ -836,6 +836,8 @@ interface Log {
     autoplay: { blockedEvents: number; verdict: string; note: string };
     starts: { kind: string; from: { state: string; t: number }; seekTo: number | null; blockedMs: number | null; end: string | null }[];
     log: { ms: number; what: string; why?: string; t: number | null }[];
+    /** what starts from the end of the video have taught */
+    replay: { leadMs: number; samples: number; held: number };
   };
 }
 async function copied(page: Page): Promise<Log> {
@@ -1040,5 +1042,363 @@ test.describe("?debug=1&sync=v2: the first start (R6-R8)", () => {
       expect(
         await page.evaluate(() => Object.keys((window as unknown as { __zyFake: { player: { events: object } } }).__zyFake.player.events)),
       ).toEqual(["onReady", "onStateChange", "onError"]);
+  });
+});
+
+/** what the panel copies of a start's measurement */
+interface Measured {
+  kind: string;
+  leadMs: number;
+  playingMs: number | null;
+  retriesMs: number[];
+  blockedMs: number | null;
+  pool: string | null;
+  notLearned: string | null;
+  /** only of a start from the end of the video */
+  settledMs?: number | null;
+  end: string | null;
+  progress: { atMs: number; loadedFraction: number | null; tickDelayMs: number | null }[];
+}
+const startsOf = async (page: Page) => (await copied(page)).v2.starts as unknown as Measured[];
+
+/** as an iPhone does: the page is hidden (or back), and the player hears of it itself */
+const showPage = (page: Page, state: "hidden" | "visible") =>
+  page.evaluate((v) => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, state);
+
+test.describe("?debug=1&sync=v2: what is measured of a start, and what teaches nothing", () => {
+  test.beforeEach(({ context }) => context.grantPermissions(["clipboard-read", "clipboard-write"]));
+
+  test("a first load of 2 s further on in the video is tried again as before; its whole time and the further try are in the copy, and it teaches nothing", async ({
+    context,
+  }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await openFresh(yigit, zumra, 2000, "?t=30");
+    await yigit.getByTestId("toggle-play").click();
+    for (const page of [yigit, zumra]) await expect.poll(async () => (await fake(page)).state).toBe(1);
+    for (const [page, row, by] of [
+      [yigit, rows(yigit, { dir: "out", kind: "play", origin: "app" }).first(), "own"],
+      [zumra, rows(zumra, { dir: "in", kind: "play", origin: "broadcast" }).first(), "room"],
+    ] as const) {
+      expect((await reasonsOf(row)).slice(0, 3)).toEqual([
+        ["seekTo", `${by}:place`],
+        ["playVideo", `${by}:start`],
+        ["playVideo", "tick:retry"],
+      ]);
+      const s = (await startsOf(page))[0];
+      expect(s).toMatchObject({ kind: "cold", pool: null, notLearned: "retry", end: "retry" });
+      expect(s.playingMs!).toBeGreaterThan(1950);
+      expect(s.playingMs!).toBeLessThan(2400);
+      // the first check after the quiet time of 1.2 s
+      expect(s.retriesMs).toHaveLength(1);
+      expect(s.retriesMs[0]).toBeGreaterThanOrEqual(1190);
+      expect(s.retriesMs[0]).toBeLessThan(1700);
+      // read from playVideo to PLAYING, past that further try
+      expect(s.progress[0]).toEqual({ atMs: 0, loadedFraction: 0, tickDelayMs: null });
+      expect(s.progress.at(-1)).toEqual({ atMs: s.playingMs, loadedFraction: expect.any(Number), tickDelayMs: null });
+      expect(s.progress.at(-1)!.loadedFraction!).toBeGreaterThan(0);
+      expect(s.progress.filter((x) => x.atMs > s.retriesMs[0] + 1 && x.atMs < s.playingMs!).length).toBeGreaterThan(0);
+      expect(await v2Of(page)).toMatchObject({ samples: { cold: 0 }, leads: { cold: 1.3 } });
+      await expect(page.getByTestId("debug-v2-start")).toContainText("öğretmedi: yeniden deneme önce geldi");
+    }
+  });
+
+  test("a start cut short and given again plays at once: that is written down and plans nothing; the next video's first start teaches", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await openFresh(yigit, zumra, 1500);
+    await yigit.evaluate(() => window.__zyFake!.setAgain(80));
+    // Play, and Pause before the picture: YouTube's player goes on loading
+    await yigit.getByTestId("toggle-play").click();
+    await yigit.waitForTimeout(500);
+    await yigit.getByTestId("toggle-play").click();
+    await yigit.waitForTimeout(1500);
+    expect((await fake(yigit)).state).toBe(-1);
+    await yigit.getByTestId("toggle-play").click();
+    await expect.poll(async () => (await fake(yigit)).state).toBe(1);
+    const [cut, again] = await startsOf(yigit);
+    expect(cut).toMatchObject({ kind: "cold", playingMs: null, retriesMs: [], pool: null, notLearned: null, end: "own" });
+    expect(again).toMatchObject({ kind: "cold", retriesMs: [], pool: null, notLearned: "earlierLoad", end: "playing" });
+    expect(again.playingMs!).toBeLessThan(400);
+    expect(await v2Of(yigit)).toMatchObject({ samples: { cold: 0 }, leads: { cold: 1.3 } });
+    await expect(yigit.getByTestId("debug-v2-start")).toContainText("öğretmedi: videonun yüklenmesi daha önce başlamıştı");
+
+    await yigit.getByRole("button", { name: "Video değiştir" }).click();
+    await openVideo(yigit, "https://youtu.be/9bZkp7q19f0");
+    for (const page of [yigit, zumra]) await expect.poll(async () => (await fake(page)).videoId).toBe("9bZkp7q19f0");
+    await yigit.waitForTimeout(1500);
+    await yigit.getByTestId("toggle-play").click();
+    await expect.poll(async () => (await fake(yigit)).state).toBe(1);
+    const next = (await startsOf(yigit)).at(-1)!;
+    expect(next).toMatchObject({ kind: "cold", leadMs: 1300, retriesMs: [], pool: "cold", notLearned: null, end: "playing" });
+    expect(next.playingMs!).toBeGreaterThan(1450);
+    expect(next.progress[0].loadedFraction).toBe(0); // nothing of this video is loaded yet
+    expect((await v2Of(yigit)).samples.cold).toBe(1);
+  });
+
+  test("the page hidden under a first load, and back: the start after the return plays at once and plans nothing", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await openFresh(yigit, zumra, 1500);
+    await yigit.evaluate(() => window.__zyFake!.setAgain(90));
+    await yigit.getByTestId("toggle-play").click();
+    await yigit.waitForTimeout(600);
+    await showPage(yigit, "hidden");
+    await yigit.waitForTimeout(1500);
+    expect((await fake(yigit)).state).toBe(-1); // the load ended with the page
+    await showPage(yigit, "visible");
+    await expect.poll(async () => (await fake(yigit)).state).toBe(1);
+    await yigit.waitForTimeout(500);
+    const starts = await startsOf(yigit);
+    // the first to act after the return is the page (a start of its own) or the engine's check (a further try), as it
+    // happens: either way it played at once, and that is named, not learned
+    const came = starts.filter((x) => x.playingMs !== null);
+    expect(came).toHaveLength(1);
+    expect(came[0].notLearned).toBe(came[0].retriesMs.length ? "hidden" : "earlierLoad");
+    expect(came[0].playingMs! - (came[0].retriesMs.at(-1) ?? 0)).toBeLessThan(400);
+    // it was read until the page was hidden, and not behind it
+    const log = (await copied(yigit)).v2.log as { ms: number; what: string }[];
+    const at = (what: string) => log.find((x) => x.what === what)!.ms - log.find((x) => x.what === "playVideo")!.ms;
+    const [gone, back] = [at("PAGE_HIDDEN"), at("PAGE_VISIBLE")];
+    expect(back - gone).toBeGreaterThan(1400);
+    expect(starts[0].progress.some((x) => x.atMs > 0 && x.atMs <= gone)).toBe(true);
+    expect(starts[0].progress.filter((x) => x.atMs > gone + 20 && x.atMs < back - 20)).toEqual([]);
+    expect(await v2Of(yigit)).toMatchObject({ samples: { cold: 0 }, leads: { cold: 1.3 } });
+  });
+
+  for (const [place, from] of [
+    ["at its beginning", ""],
+    // the player's states look like a load that goes on: only YouTube's onAutoplayBlocked tells it apart
+    ["at 0:30", "?t=30"],
+  ] as const)
+    test(`a video ${place}, the browser refuses the start, and the user taps YouTube's own button before the next try: the time of that tap plans nothing`, async ({
+      context,
+    }) => {
+      const { yigit, zumra } = await pair(context, { yigit: V2, zumra: `${V2}&autoplay=blocked` });
+      await openFresh(yigit, zumra, 700, from);
+      await zumra.evaluate(() => {
+        window.__zyFake!.setAgain(120); // YouTube's player loaded on meanwhile
+        const { events } = (window as unknown as { __zyFake: { player: { events: { onAutoplayBlocked?(e: unknown): void } } } }).__zyFake.player;
+        const told = events.onAutoplayBlocked!;
+        let tapped = false;
+        events.onAutoplayBlocked = (e) => {
+          told(e);
+          if (!tapped) setTimeout(() => document.querySelector<HTMLElement>('[data-testid="fake-player"]')!.click(), 250);
+          tapped = true;
+        };
+      });
+      await yigit.getByTestId("toggle-play").click();
+      for (const page of [yigit, zumra]) await expect.poll(async () => (await fake(page)).state).toBe(1);
+      const refused = (await startsOf(zumra))[0];
+      expect(refused).toMatchObject({ kind: "cold", retriesMs: [], blockedMs: expect.any(Number), pool: null, notLearned: "refused", end: "playing" });
+      expect(refused.blockedMs!).toBeGreaterThan(290);
+      expect(refused.playingMs! - refused.blockedMs!).toBeGreaterThan(360); // the user's 250 ms are in it
+      expect(refused.playingMs!).toBeLessThan(1190);
+      expect(await v2Of(zumra)).toMatchObject({ samples: { cold: 0 }, leads: { cold: 1.3 } });
+      await expect(zumra.getByTestId("debug-v2-start")).toContainText("öğretmedi: tarayıcı başlatmayı reddetmişti, süre kullanıcının dokunuşunu bekledi");
+      // nothing was refused on the other phone: its first load teaches as ever
+      expect((await startsOf(yigit))[0]).toMatchObject({ blockedMs: null, pool: "cold", notLearned: null });
+      expect(await asked(zumra)).toBe(false);
+
+      await zumra.getByRole("button", { name: "Video değiştir" }).click();
+      await openVideo(zumra, "https://youtu.be/9bZkp7q19f0");
+      for (const page of [yigit, zumra]) await expect.poll(async () => (await fake(page)).videoId).toBe("9bZkp7q19f0");
+      await zumra.waitForTimeout(1500);
+      await zumra.getByTestId("toggle-play").click();
+      await expect.poll(async () => (await fake(zumra)).state).toBe(1);
+      const next = (await startsOf(zumra)).at(-1)!;
+      expect(next).toMatchObject({ kind: "cold", leadMs: 1300, retriesMs: [], blockedMs: null, pool: "cold", notLearned: null, end: "playing" });
+      expect(next.playingMs!).toBeGreaterThan(650);
+      expect((await v2Of(zumra)).samples.cold).toBe(1);
+    });
+
+  test("a video watched to its end and started again, twice: planned with what such starts take, nobody is moved, and the next video is planned with first loads", async ({
+    context,
+  }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    const both = [yigit, zumra];
+    await openFresh(yigit, zumra, 1500);
+    for (const page of both) await page.evaluate(() => window.__zyFake!.setReplay(200));
+    const poolOf = async (page: Page) => (await copied(page)).v2.replay;
+    /** the corrections since this phone's newest start */
+    const moved = async (page: Page) => {
+      const { log } = (await copied(page)).v2;
+      return log.slice(log.findLastIndex((x) => x.why?.endsWith(":start"))).filter((x) => x.why?.endsWith(":drift"));
+    };
+    await yigit.getByTestId("toggle-play").click();
+    for (const page of both) {
+      expect((await lastStarted(page)).pool).toBe("cold");
+      expect(await poolOf(page)).toEqual({ leadMs: 800, samples: 0, held: 0 });
+    }
+    for (let i = 0; i < 2; i++) {
+      await yigit.waitForTimeout(1500);
+      await yigit.evaluate(() => window.__zyFake!.userSeek(598.5));
+      // the video of one phone ends first; the room pauses there, and the other's may stop just before its end
+      await expect.poll(async () => (await fake(yigit)).state === 0 || (await fake(zumra)).state === 0).toBe(true);
+      await yigit.waitForTimeout(1200);
+      const at = (await fake(yigit)).state === 0 ? yigit : zumra;
+      const before = await poolOf(at);
+      if (before.samples === 0) expect(before.leadMs).toBe(800);
+      await at.getByTestId("toggle-play").click();
+      await expect.poll(async () => (await poolOf(at)).samples).toBe(before.samples + 1);
+      const s = (await startsOf(at)).at(-1)!;
+      expect(s).toMatchObject({ kind: "cold", from: { state: "ENDED" }, leadMs: before.leadMs, retriesMs: [], pool: "replay", notLearned: null, end: "playing" });
+      expect(s.playingMs!).toBeLessThan(130); // YouTube says PLAYING at once
+      expect(s.settledMs!).toBeGreaterThan(185); // it plays 200 ms after the call
+      expect(s.settledMs!).toBeLessThan(400);
+      await expect(at.getByTestId("debug-v2-start")).toContainText("bu telefon · sondan yeniden başlatma · seekTo(");
+      await expect(at.getByTestId("debug-v2-start")).toContainText("havuz: sondan yeniden başlatma");
+      await expect(at.getByTestId("debug-v2-leads")).toHaveAttribute("data-samples-replay", String(before.samples + 1));
+      await yigit.waitForTimeout(1500);
+      for (const page of both) {
+        expect((await fake(page)).state).toBe(1);
+        expect(await moved(page)).toEqual([]);
+        expect((await v2Of(page)).samples.cold).toBe(1);
+      }
+    }
+    expect(Math.abs(await ahead(yigit, zumra))).toBeLessThan(TOGETHER);
+
+    const learned = (await v2Of(yigit)).leads.cold;
+    expect(learned).toBeGreaterThan(1.45);
+    await yigit.getByRole("button", { name: "Video değiştir" }).click();
+    await openVideo(yigit, "https://youtu.be/9bZkp7q19f0");
+    for (const page of both) await expect.poll(async () => (await fake(page)).videoId).toBe("9bZkp7q19f0");
+    await yigit.waitForTimeout(1500);
+    await yigit.getByTestId("toggle-play").click();
+    for (const page of both) expect((await lastStarted(page)).pool).toBe("cold");
+    expect((await startsOf(yigit)).at(-1)!.leadMs).toBeCloseTo(learned * 1000, 0);
+    await yigit.waitForTimeout(1500);
+    for (const page of both) expect(await moved(page)).toEqual([]);
+  });
+
+  test("another video, and Play at once, while YouTube still answers for the one that has ended: planned as a first load, and nothing is learned", async ({
+    context,
+  }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    const both = [yigit, zumra];
+    await openFresh(yigit, zumra, 900);
+    for (const page of both) await page.evaluate(() => window.__zyFake!.setReplay(200));
+    const learnedOf = async (page: Page) => ({
+      cold: (await v2Of(page)).samples.cold,
+      replay: (await copied(page)).v2.replay.samples,
+    });
+    await yigit.getByTestId("toggle-play").click();
+    for (const page of both) expect((await lastStarted(page)).pool).toBe("cold");
+    /** the video of one phone ends first, and the room pauses there */
+    const end = async () => {
+      await yigit.waitForTimeout(1500);
+      await yigit.evaluate(() => window.__zyFake!.userSeek(598.5));
+      await expect.poll(async () => (await fake(yigit)).state === 0 || (await fake(zumra)).state === 0).toBe(true);
+      await yigit.waitForTimeout(1200);
+      return (await fake(yigit)).state === 0 ? yigit : zumra;
+    };
+    // that phone learns what a start from the end takes
+    const first = await end();
+    await first.getByTestId("toggle-play").click();
+    await expect.poll(async () => (await learnedOf(first)).replay).toBe(1);
+    const at = await end();
+    const [before, plan] = [await learnedOf(at), (await v2Of(at)).leads.cold * 1000];
+    expect(before.cold).toBe(1);
+    expect(plan).toBeGreaterThan(850);
+
+    await at.evaluate(() => window.__zyFake!.setStale(600)); // longer than measured: the click below comes in time on a busy computer too
+    await at.getByRole("button", { name: "Video değiştir" }).click();
+    await at.getByLabel("YouTube bağlantısı").fill("https://youtu.be/9bZkp7q19f0");
+    await at.getByRole("button", { name: "Aç", exact: true }).evaluate((open: HTMLElement) => {
+      open.click();
+      const wait = setInterval(() => {
+        if (window.__zyFake!.snapshot().videoId !== "9bZkp7q19f0") return;
+        clearInterval(wait);
+        setTimeout(() => document.querySelector<HTMLElement>('[data-testid="toggle-play"]')!.click(), 60);
+      }, 5);
+    });
+    for (const page of both) await expect.poll(async () => (await fake(page)).videoId).toBe("9bZkp7q19f0");
+    for (const page of both) await expect.poll(async () => (await fake(page)).state).toBe(1);
+    const s = (await startsOf(at)).at(-1)!;
+    expect(s).toMatchObject({ kind: "cold", from: { state: "ENDED" }, retriesMs: [], pool: null, notLearned: "oldVideo", end: "playing" });
+    expect(s.leadMs).toBeCloseTo(plan, 0);
+    expect(s.playingMs!).toBeLessThan(600); // of the video before: this one's first load takes 900 ms
+    expect(Object.keys(s)).not.toContain("settledMs");
+    await expect(at.getByTestId("debug-v2-start")).toContainText("bu telefon · soğuk başlangıç · seekTo(");
+    await expect(at.getByTestId("debug-v2-start")).toContainText("öğretmedi: YouTube henüz önceki videonun sonundaydı");
+    expect(await learnedOf(at)).toEqual(before);
+  });
+
+  test("how late the engine's checks run: a page kept busy for half a second shows it, with what was loaded at every check", async ({ context }) => {
+    const { yigit, zumra } = await pair(context, { yigit: V2, zumra: V2 });
+    await openFresh(yigit, zumra, 1800);
+    await yigit.getByTestId("toggle-play").click();
+    await yigit.waitForTimeout(300);
+    await yigit.evaluate(() => {
+      const end = performance.now() + 500;
+      while (performance.now() < end);
+    });
+    await expect.poll(async () => (await fake(yigit)).state).toBe(1);
+    const s = (await startsOf(yigit))[0];
+    expect(s).toMatchObject({ kind: "cold", retriesMs: [], pool: "cold", notLearned: null, end: "playing" });
+    const checks = s.progress.slice(1, -1);
+    expect(checks.length).toBeGreaterThanOrEqual(3);
+    // due within the first 250 ms of the busy half second, it ran after it
+    expect(Math.max(...checks.map((x) => x.tickDelayMs ?? 0))).toBeGreaterThan(200);
+    expect(Math.max(...checks.map((x) => x.tickDelayMs ?? 0))).toBeLessThan(900);
+    for (const x of checks) {
+      expect(x.tickDelayMs === null || x.tickDelayMs >= 0).toBe(true);
+      expect(x.loadedFraction).toBe(0);
+    }
+    const at = s.progress.map((x) => x.atMs);
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+    expect(at[0]).toBe(0);
+    expect(at.at(-1)).toBe(s.playingMs);
+    expect(s.progress.at(-1)!.loadedFraction!).toBeGreaterThan(0);
+  });
+
+  test("the default start, with the panel and without it, never asks YouTube what is loaded, and its copy has none of the fields; v2 does", async ({
+    context,
+  }) => {
+    const count = (page: Page) =>
+      page.evaluate(() => {
+        const w = window as unknown as { __zyFake: { player: { getVideoLoadedFraction(): number } }; __asks: number };
+        const p = w.__zyFake.player;
+        const real = p.getVideoLoadedFraction.bind(p);
+        w.__asks = 0;
+        p.getVideoLoadedFraction = () => {
+          w.__asks++;
+          return real();
+        };
+      });
+    const asks = (page: Page) => page.evaluate(() => (window as unknown as { __asks: number }).__asks);
+    const { yigit, zumra } = await pair(context, { yigit: "?debug=1", zumra: "" });
+    await openFresh(yigit, zumra, 1500, "?t=30");
+    for (const page of [yigit, zumra]) await count(page);
+    const play = async () => {
+      await yigit.getByTestId("toggle-play").click();
+      for (const page of [yigit, zumra]) await expect.poll(async () => (await fake(page)).state).toBe(1);
+      await yigit.waitForTimeout(500);
+    };
+    await play();
+    await showPage(yigit, "hidden");
+    await yigit.waitForTimeout(500);
+    await showPage(yigit, "visible");
+    await yigit.waitForTimeout(500);
+    await yigit.getByTestId("toggle-play").click();
+    await yigit.waitForTimeout(500);
+    await play();
+    for (const page of [yigit, zumra]) expect(await asks(page)).toBe(0);
+    await yigit.getByRole("button", { name: "Kopyala (JSON)" }).click();
+    await expect(yigit.getByTestId("debug-copy-status")).toHaveText("Kopyalandı");
+    const json = await yigit.evaluate(() => navigator.clipboard.readText());
+    expect(JSON.parse(json)).not.toHaveProperty("v2");
+    for (const f of ["retriesMs", "notLearned", "progress", "loadedFraction", "tickDelayMs"]) expect(json).not.toContain(f);
+    await yigit.close();
+
+    const again = await context.newPage();
+    await login(again, "Yiğit", V2);
+    await expect.poll(async () => (await fake(again)).videoId).toBe(VIDEO);
+    await count(again);
+    await again.getByTestId("toggle-play").click(); // the room's pause
+    await again.waitForTimeout(500);
+    await again.getByTestId("toggle-play").click();
+    await expect.poll(async () => (await fake(again)).state).toBe(1);
+    expect(await asks(again)).toBeGreaterThan(0);
   });
 });

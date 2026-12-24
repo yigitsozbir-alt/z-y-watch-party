@@ -40,6 +40,8 @@ export interface PlayerAdapter {
   currentTime(): number;
   /** false: the provider gives no time right now, and currentTime() only answers 0; left out: it always does */
   timeKnown?(): boolean;
+  /** how much of the video is loaded (0..1); null: the provider gives no number; left out: it has none. Asked in ?debug=1&sync=v2 only */
+  loadedFraction?(): number | null;
   duration(): number;
   state(): number;
   videoId(): string | null;
@@ -87,6 +89,11 @@ export interface StartNote {
    * another version sends back whatever it holds as well, but stays on `at`.
    */
   heard?: boolean;
+  /**
+   * a cold start of a player that stood at the end of the video: no first load, so its `lead` says nothing about
+   * one, and it is learned apart (StartPool); left out: it did not stand there, or an older page does not say
+   */
+  replay?: boolean;
 }
 
 export interface EngineSnapshot {
@@ -194,6 +201,39 @@ export interface SeekInfo {
 /** Why a timed start ended: it showed PLAYING, or something else came first (then it teaches nothing). */
 export type StartEnd = "playing" | "own" | "pause" | "seek" | "retry" | "tap" | "load" | "detach" | "restart";
 
+/**
+ * Why a start that showed PLAYING taught nothing (?debug=1&sync=v2), the first that applies:
+ *  - hidden: the page was hidden meanwhile
+ *  - retry: it was given again on the way, so which playVideo it answered to cannot be told
+ *  - refused: the browser had refused it, as YouTube said (onAutoplayBlocked). It plays because the user tapped
+ *    YouTube's own button, so its time is mostly how long that took
+ *  - oldVideo: the video had just been cued, and YouTube still answered for the one before, which had ended: it
+ *    starts that one again, and the play is lost as the new one comes (on a computer), so the PLAYING was not its own
+ *  - unsettled: it began at the end of the video and has not played steadily yet, or something came before it did
+ *    (a pause, a seek, the page hidden): see StartRecord.settled
+ *  - earlierLoad: a cold start whose video something had begun to load before it, since it was cued
+ *    (a start cut short, a refused one), or some of which was loaded, as YouTube said: how much there
+ *    was still to load cannot be told
+ *  - implausible: no time a start can take (StartEstimate.add)
+ */
+export type StartSkip = "hidden" | "retry" | "refused" | "oldVideo" | "unsettled" | "earlierLoad" | "implausible";
+
+/** What a start teaches: its kind's latency, or (replay) that of a start from the end of the video, which is planned as a cold one. */
+export type StartPool = StartKind | "replay";
+
+/**
+ * One reading taken while a start was under way (?debug=1&sync=v2). It is written down, and nothing goes by it,
+ * but for the first one's `loaded`: with some of its video loaded, a cold start teaches nothing ("earlierLoad").
+ */
+export interface StartReading {
+  /** ms since the start's playVideo, the first one if it was given again */
+  ms: number;
+  /** what the player said was loaded then (0..1); null: it gave no number, or none for this video yet */
+  loaded: number | null;
+  /** how much later than planned the check (tick) that took this reading ran (ms), at least (see readStart); null: no check took it, or its planned time is not known */
+  tickDelay: number | null;
+}
+
 /** R3 (?debug=1&sync=v2): one start this phone made, and what it learned from it. */
 export interface StartRecord {
   /** when playVideo was given: server-synchronised epoch ms */
@@ -224,14 +264,14 @@ export interface StartRecord {
   ms: number | null;
   /** after a seek (R5: or while one of the engine's own still loaded): whether it was slow; null when there was no seek to compare it for */
   slow: boolean | null;
-  /** the learning pool its sample went to; null: none (pending, ended before PLAYING, implausible) */
-  pool: StartKind | null;
+  /** the learning pool its sample went to; null: none (pending, ended before PLAYING, or see `skipped`) */
+  pool: StartPool | null;
   /** null while pending */
   end: StartEnd | null;
   /** R8: ms from playVideo to YouTube's onAutoplayBlocked; null: none came while pending, which proves nothing */
   blocked: number | null;
   /** R5, remote: the sender's start as its note gave it (lead in ms); null: our own play, or no usable note came */
-  sender: Pick<StartNote, "kind" | "lead" | "learned"> | null;
+  sender: Pick<StartNote, "kind" | "lead" | "learned" | "replay"> | null;
   /** R5: how much later than planned the sender's player (own: this one) was when it was measured (ms, see StartNote.began); null: not measured */
   late: number | null;
   /**
@@ -247,6 +287,23 @@ export interface StartRecord {
   left: number | null;
   /** R5, own: whether the other phone has said that it goes by our measured start, so both do; null: not measured */
   agreed: boolean | null;
+  /** ms from this start's playVideo to each further one the tick gave because it had not come up; such a start keeps the end "retry" */
+  retries: number[];
+  /** given again on the way: its first playVideo -> PLAYING (ms), which `ms` leaves out; null: not given again, or not come up */
+  shown: number | null;
+  /** it showed PLAYING and taught nothing: why; null: it did teach, or did not show PLAYING */
+  skipped: StartSkip | null;
+  /**
+   * only there for a start from the end of the video: ms from playVideo until it really played, by where it was
+   * once it played steadily. That is what it teaches, not `ms`: YouTube says PLAYING some 20 to 75 ms after such a
+   * start, loads after that, and really plays 0.1 to 1.2 s after it (on a computer); null: not measured
+   */
+  settled?: number | null;
+  /**
+   * what was read on the way: at playVideo (just before the start's own commands), at every check until PLAYING
+   * (none while the page was hidden, nor after ten seconds), and then
+   */
+  readings: StartReading[];
 }
 
 export interface SyncV2Info {
@@ -262,6 +319,8 @@ export interface SyncV2Info {
   samples: Record<StartKind, number>;
   /** R7: how many of the resume samples are so slow that they do not count until there are three */
   held: number;
+  /** a start from the end of the video, in place of `leads.cold`: its latency (s; prior.coldAgain until a sample counts), the samples behind it, and how many of them do not count yet (R7) */
+  replay: { lead: number; samples: number; held: number };
   last: StartDecision | null;
   /**
    * R1: the learned window (ms; 0: no start is expected to be slow after a seek) and the
@@ -287,6 +346,34 @@ export type PlayerCall = "load" | "cue" | "play" | "pause" | "seek";
 
 /** What made the engine apply the room's state to the player: a state that came in, a new player, the page's return, the tick. */
 type Applied = "room" | "attach" | "return" | "tick";
+
+/** v2: a start being timed until the player shows PLAYING */
+interface Timed {
+  kind: StartKind;
+  /** its playVideo (mono ms) */
+  mono: number;
+  rec: StartRecord;
+  /** R5: a seek of the engine's own still loaded under it */
+  waits: boolean;
+  /** a cold one whose video had begun to load before it (see StartSkip) */
+  earlier: boolean;
+  /** when the page was first hidden under it (mono ms; 0: it already was when it was given); null: never */
+  away: number | null;
+  /** a check (tick) came late under it, as in a hidden page, which is slowed down, or stands still */
+  held: boolean;
+}
+
+/** v2: the player as a start finds it, read before the start's own commands: a seek already loads a cued video */
+interface Found {
+  /** its state (PS) */
+  st: number;
+  /** its time (s); null: YouTube gave none */
+  t: number | null;
+  /** what it says is loaded (0..1); null: no number, or none for this video yet */
+  loaded: number | null;
+  /** something had begun to load its video since it was cued */
+  ran: boolean;
+}
 
 /**
  * R8 (?debug=1&sync=v2): why the engine gave a command: what made it act, and what for.
@@ -419,7 +506,8 @@ export const LATENCY = {
  *    whole load, so the tick takes a slow one for a refused start and skips into the video;
  *    without it YouTube shows BUFFERING (both measured in a desktop browser, not on an iPhone).
  *    From any other position the seek stays.
- *  - R7: one extremely slow resume among the first ones does not plan the next (StartEstimate).
+ *  - R7: one extremely slow resume, or start from the end of the video, among the first ones does not plan the next
+ *    (StartEstimate).
  *  - R8: every command says why it was given, and YouTube's onAutoplayBlocked is recorded.
  */
 export const SYNC_V2 = {
@@ -472,6 +560,28 @@ const COLD_AGAIN_S = 0.8;
 
 /** R3 (?debug=1&sync=v2): how many of the newest starts the panel and the JSON keep */
 const START_RECORDS = 20;
+
+/** how often the page is to call tick() (ms) */
+export const TICK_MS = 250;
+
+/** ?debug=1&sync=v2: readings kept of one start besides the one at PLAYING: ten seconds of checks */
+const START_READINGS = 41;
+
+/**
+ * ?debug=1&sync=v2: a check may seem this much early (ms), as clocks are read to the millisecond.
+ * Earlier still, it was not planned TICK_MS after the one before: some browsers keep the first
+ * rhythm after a late check (Chromium), others go on from the late one (WebKit).
+ */
+const TICK_EARLY_MS = 2;
+
+/** ?debug=1&sync=v2: with more than this between two checks (ms) the page was held up: a hidden one is slowed down, or stands still */
+const TICK_HELD_MS = TICK_MS + 50;
+
+/**
+ * ?debug=1&sync=v2: a load that began no longer than this before a start (ms) is that start's own:
+ * as the page comes back, the room's state and the return may both give the start, one right after the other.
+ */
+const AT_ONCE_MS = 20;
 
 export function median(xs: readonly number[]): number | null {
   if (xs.length === 0) return null;
@@ -629,10 +739,11 @@ const START_KINDS = new Set<unknown>(["cold", "resume", "resumeSeek", "afterSeek
 function startNote(s: PlaybackState, at: number): StartNote | undefined {
   const n: unknown = s.start;
   if (!s.playing || !n || typeof n !== "object") return undefined;
-  const { ver, kind, lead, learned, began } = n as Record<string, unknown>;
+  const { ver, kind, lead, learned, began, replay } = n as Record<string, unknown>;
   if (ver !== SYNC_V2.version || !(kind === null || START_KINDS.has(kind))) return undefined;
   if (typeof lead !== "number" || !(lead >= 0 && lead <= SYNC_V2.maxLead * 1000)) return undefined;
   const note: StartNote = { ver, kind: kind as StartKind | null, lead, learned: learned === true };
+  if (kind === "cold" && replay === true) note.replay = true;
   if (typeof began === "number" && Math.abs(began - at) <= TUNING.driftMax * 1000 + 1) {
     note.began = began;
     note.heard = true; // this phone goes by it from now on
@@ -713,10 +824,31 @@ export class SyncEngine {
     afterSeek: new StartEstimate(SYNC_V2.prior.afterSeek),
   };
   /**
-   * H3: the start being timed until the player shows PLAYING (mono ms) and its record; always null
-   * outside v2. R5: `waits`: a seek of the engine's own still loaded under it
+   * v2: a start from the end of the video, apart from `est.cold`: that one is a first load, which takes far longer.
+   * In one pool the two spoil each other's plan by about a second, which is a visible correction on both phones.
+   * R7: trusted as far as a resume, since it takes about as long where the beginning is still loaded.
    */
-  private startIssued: { kind: StartKind; mono: number; rec: StartRecord; waits: boolean } | null = null;
+  private readonly replayEst = new StartEstimate(COLD_AGAIN_S, -100, SYNC_V2.prior.resume + TUNING.driftMax);
+  /** v2: such a start that has shown PLAYING, until it plays steadily and can be measured (replayDone) */
+  private replaying: Timed | null = null;
+  /** H3: the start being timed until the player shows PLAYING; always null outside v2 */
+  private startIssued: Timed | null = null;
+  /** v2: the start being measured: the same one, but also past a retry, which ends its timing (nothing is learned) and not its measurement */
+  private measuring: Timed | null = null;
+  /** v2: when the last check (tick) ran with the page in sight (mono ms); null: none has since it was hidden */
+  private lastTick: number | null = null;
+  /** v2: when the last check ran, in sight or not (mono ms) */
+  private checked = 0;
+  /**
+   * v2: since when this video loads (mono ms), the engine having put it there: our first seek or play of it, or a load
+   * that was to play at once; 0: YouTube told of one (BUFFERING, PLAYING) that nothing of ours began; null: it has not begun
+   */
+  private loadSince: number | null = null;
+  /**
+   * v2: the engine has cued a video and YouTube has not said so yet: until then (170 to 500 ms on a computer) it
+   * answers for the one before. After a load that is to play at once it gives no number, then the new one's.
+   */
+  private cueing = false;
   /** the last start this phone made in v2, for the panel */
   private lastStart: StartDecision | null = null;
   /** R1 (v2): how soon after a seek a start is still slow, learned */
@@ -819,7 +951,7 @@ export class SyncEngine {
     kind: StartKind,
     seekTo: number | null,
     lead: number,
-    from: { st: number; t: number | null },
+    from: Found,
     sender: StartRecord["sender"] = null,
   ): void {
     this.endStart("restart");
@@ -849,22 +981,102 @@ export class SyncEngine {
       stop: null,
       left: null,
       agreed: null,
+      retries: [],
+      shown: null,
+      skipped: null,
+      ...(this.atEnd(from.st) ? { settled: null } : {}),
+      readings: [{ ms: 0, loaded: from.loaded, tickDelay: null }],
     };
     this.compared = false;
     this.rec = rec;
     this.starts.push(rec);
     if (this.starts.length > START_RECORDS) this.starts.shift();
     const waits = this.player !== null && this.loading(this.player);
-    this.startIssued = { kind, mono, rec, waits };
+    // a paused player has its video ready, that is what a resume is; a cold one is to load it
+    const earlier = kind === "cold" && (from.ran || (from.loaded ?? 0) > 0);
+    this.startIssued = this.measuring = { kind, mono, rec, waits, earlier, away: this.hidden() ? 0 : null, held: false };
     if (kind === "cold" && seekTo === null) this.openingSince = mono;
   }
 
   /** v2: the start being timed ended before PLAYING, so it teaches nothing (a no-op outside v2) */
   private endStart(end: StartEnd): void {
+    if (end !== "retry") this.measuring = null;
+    this.replaying = null;
     const s = this.startIssued;
     if (!s) return;
     s.rec.end = end;
     this.startIssued = null;
+  }
+
+  /**
+   * v2: the player as a start finds it; `st` and `t` (ownTime()) as read before its commands. One that says CUED has
+   * loaded nothing since, except in the moment after it was told to play, when it still says so.
+   */
+  private found(p: Commanded, st: number, t: number | null): Found {
+    const since = this.loadSince;
+    const ran = since !== null && this.mono() - since > AT_ONCE_MS && (st !== PS.CUED || this.tried);
+    return { st, t, loaded: this.loadedNow(p), ran };
+  }
+
+  /** v2: what the player says is loaded (0..1); null: it gives no number, or still the one of the video before */
+  private loadedNow(p: Commanded): number | null {
+    return this.cueing ? null : (p.loadedFraction?.() ?? null);
+  }
+
+  /**
+   * v2: one check of a start under way: what is loaded, and how much later than planned the check
+   * runs. The page's timer does not say when it was planned, only that it is due TICK_MS after the
+   * check before; so there is no number for the first check after the page was hidden (its timers
+   * are slowed down, or stand still), nor for one that comes sooner than that. A number is the
+   * least it can have been: the browser may count from a little before the check before ran
+   * (WebKit), or from when that one was due (Chromium: too small where two in a row are late).
+   * A start under which one came late is marked (`held`), in sight or not: see wasAway().
+   */
+  private readStart(): void {
+    const away = this.hidden();
+    const m = this.mono();
+    const last = this.lastTick;
+    const q = this.measuring;
+    if (q && this.heldUp(q, m)) q.held = true;
+    this.checked = m;
+    this.lastTick = away ? null : m;
+    const p = this.player;
+    if (!q || away || !p || !p.ready() || q.rec.readings.length >= START_READINGS) return;
+    const late = last === null ? null : m - last - TICK_MS;
+    const tickDelay = late === null || late < -TICK_EARLY_MS ? null : Math.max(0, late);
+    q.rec.readings.push({ ms: m - q.mono, loaded: this.loadedNow(p), tickDelay });
+  }
+
+  /** v2: the player shows PLAYING: that ends the measurement of the start under way, also of one that was given again; `loading`: see wasAway() */
+  private startShown(p: Commanded, m: number, loading: number): void {
+    const q = this.measuring;
+    if (!q) return;
+    this.measuring = null;
+    q.rec.readings.push({ ms: m - q.mono, loaded: this.loadedNow(p), tickDelay: null });
+    if (q.rec.end !== "retry") return;
+    q.rec.shown = m - q.mono;
+    q.rec.skipped = this.wasAway(q, loading) ? "hidden" : "retry";
+  }
+
+  /** v2: at `m` (mono ms) the next check is late, counted from the last one, or from the start if that came later */
+  private heldUp(s: Timed, m: number): boolean {
+    return m - Math.max(this.checked, s.mono) > TICK_HELD_MS;
+  }
+
+  /**
+   * v2: the page was hidden while the start was under way, so its time is not the player's.
+   * `loading`: since when the player has said BUFFERING, up to its PLAYING (mono ms; 0: it did not).
+   * A first load that said so from before the page was hidden has gone on all the while, and its
+   * time counts, if the page went on as well, its checks on time: held up, it may have heard late
+   * what happened. On a computer (with an iPhone's user agent) the load went on if the page was
+   * hidden before YouTube asked for the video's data, else YouTube ended it and said UNSTARTED;
+   * and a page hidden for more than about half a second was held up.
+   */
+  private wasAway(s: Timed, loading: number): boolean {
+    if (this.hidden()) return true;
+    if (s.away === null) return false;
+    const wentOn = s.kind === "cold" && loading > 0 && loading <= s.away;
+    return !wentOn || s.held || this.heldUp(s, this.mono());
   }
 
   /**
@@ -877,8 +1089,22 @@ export class SyncEngine {
     return this.v2 && st === PS.CUED && t === 0 && this.putAt === 0;
   }
 
+  /**
+   * v2: the player stands at the end of its video. One that has not played here has not ended either: for 160 to
+   * 320 ms after a cue YouTube still answers for the video before (on a computer), and that end is the other one's.
+   */
+  private atEnd(st: number): boolean {
+    return st === PS.ENDED && !this.unplayed;
+  }
+
+  /** v2: how long a start from the end of the video is expected to take (s): by such starts alone, whatever first loads take */
+  private replayLead(): number {
+    return Math.max(0, this.replayEst.value());
+  }
+
   /** R6 (v2): how long a cold start from this state is expected to take (s): the trial value is for a video's first start only */
   private coldLead(st: number): number {
+    if (this.atEnd(st)) return this.replayLead();
     const again = this.begun || st === PS.ENDED;
     return again && !this.est.cold.learned ? COLD_AGAIN_S : this.est.cold.value();
   }
@@ -900,8 +1126,16 @@ export class SyncEngine {
    * R5: a seek of the engine's own may load under such a start as well (the tick gave seek and
    * play as the page came back, and the page starts it once more; a small alignment while
    * paused): a slow one then teaches the start with a seek, not the resume.
+   * A time that is not what a start of its kind takes teaches nothing, and what was learned stays:
+   * the page was hidden meanwhile (`away`), the browser had refused the start and the user's tap
+   * made it play, or a cold start's video had begun to load before it (`s.earlier`): on a computer
+   * YouTube's player showed PLAYING mostly 30 to 290 ms after such a start, and 400 ms or more
+   * after a first one, which would then be planned with that. Nor does one that found the player at the
+   * end of the video before (atEnd): it is that one that showed PLAYING.
+   * A start from the end of the video is measured once it plays steadily (replayDone), and teaches
+   * its own pool.
    */
-  private learnStart(s: { kind: StartKind; rec: StartRecord; waits: boolean }, ms: number): void {
+  private learnStart(s: Timed, ms: number, away: boolean): void {
     const rec = s.rec;
     rec.ms = ms;
     rec.end = "playing";
@@ -912,9 +1146,29 @@ export class SyncEngine {
     const pool: StartKind = slow === null ? own : !slow ? "resume" : rec.seek ? "afterSeek" : "resumeSeek";
     rec.slow = slow;
     // an implausible time teaches nothing, the window included (so what was learned here never plans afterSeek without a sample)
-    if (!this.est[pool].add(ms)) return;
+    if (away) rec.skipped = "hidden";
+    else if (rec.blocked !== null) rec.skipped = "refused";
+    else if (rec.settled !== undefined) {
+      rec.skipped = "unsettled";
+      this.replaying = s;
+    } else if (rec.st === PS.ENDED) rec.skipped = "oldVideo";
+    else if (s.earlier) rec.skipped = "earlierLoad";
+    else if (!this.est[pool].add(ms)) rec.skipped = "implausible";
+    if (rec.skipped) return;
     rec.pool = pool;
     if (slow !== null && rec.seek) this.seekWindow.observe(rec.seek.sinceMs, slow);
+  }
+
+  /** v2: the player plays steadily: a start from the end of the video is measured by where that has brought it, and teaches its own pool */
+  private replayDone(t: number, m: number): void {
+    const s = this.replaying;
+    if (!s || s.rec.seekTo === null) return;
+    this.replaying = null;
+    const ms = m - s.mono - (t - s.rec.seekTo) * 1000;
+    s.rec.settled = ms;
+    const taught = this.replayEst.add(ms);
+    s.rec.pool = taught ? "replay" : null;
+    s.rec.skipped = taught ? null : "implausible";
   }
 
   private driftLimits(): { max: number; strikes: number } {
@@ -951,11 +1205,14 @@ export class SyncEngine {
         this.openingSince = 0;
         this.unplayed = true;
         this.tried = autoplay;
+        this.loadSince = autoplay ? this.mono() : null;
+        this.cueing = !autoplay;
         this.begun = autoplay || (this.begun && p.videoId() === id);
         p.loadVideo(id, start, autoplay, why);
       },
       play: (why) => {
         this.tried = this.begun = true;
+        this.loadSince ??= this.mono();
         p.play(why);
       },
       pause: (why) => {
@@ -968,6 +1225,7 @@ export class SyncEngine {
         this.putAt = t;
         const from = p.currentTime();
         const mono = this.mono();
+        this.loadSince ??= mono;
         const k = this.sent; // it may show later than this one is given
         this.sent = { to: t, from, via: k ? [...k.via, k.to] : [], mono, moving: p.state() === PS.PLAYING };
         this.aligning = null; // one more seek: how long an alignment takes cannot be told any more
@@ -977,6 +1235,7 @@ export class SyncEngine {
       },
       currentTime: () => p.currentTime(),
       timeKnown: () => p.timeKnown?.() !== false,
+      loadedFraction: () => p.loadedFraction?.() ?? null,
       duration: () => p.duration(),
       state: () => p.state(),
       videoId: () => p.videoId(),
@@ -1178,6 +1437,7 @@ export class SyncEngine {
       },
       currentTime: () => p.currentTime(),
       timeKnown: () => p.timeKnown?.() !== false,
+      loadedFraction: () => p.loadedFraction?.() ?? null,
       duration: () => p.duration(),
       state: () => p.state(),
       videoId: () => p.videoId(),
@@ -1251,10 +1511,17 @@ export class SyncEngine {
         afterSeek: this.est.afterSeek.count,
       },
       held: this.est.resume.held,
+      replay: { lead: this.replayLead(), samples: this.replayEst.count, held: this.replayEst.held },
       last: this.lastStart ? { ...this.lastStart } : null,
       window: { ms: this.seekWindow.value(), obs: this.seekWindow.observations },
       seek: k ? { type: k.type, by: k.by, sinceMs: this.mono() - k.mono, dist: k.dist } : null,
-      starts: this.starts.map((r) => ({ ...r, seek: r.seek ? { ...r.seek } : null, sender: r.sender ? { ...r.sender } : null })),
+      starts: this.starts.map((r) => ({
+        ...r,
+        seek: r.seek ? { ...r.seek } : null,
+        sender: r.sender ? { ...r.sender } : null,
+        retries: [...r.retries],
+        readings: r.readings.map((x) => ({ ...x })),
+      })),
       current: this.rec !== null,
       aligns: this.aligns,
       alignLead: this.alignStop.value(),
@@ -1332,7 +1599,10 @@ export class SyncEngine {
     this.sent = this.aligning = null;
     this.putAt = this.openingSince = 0; // R6 (v2): a new player shows its video from the beginning
     this.unplayed = this.v2;
-    this.tried = this.begun = false;
+    this.tried = this.begun = this.cueing = false;
+    // v2: a new player has all of its video to load, unless YouTube's own button was pressed before the page had it
+    const st = this.v2 ? player.state() : PS.CUED;
+    this.loadSince = st === PS.CUED || st === PS.UNSTARTED ? null : 0;
     this.last = null;
     this.playAttempts = 0;
     this.lastSeek = null; // v2: seeks are remembered per player
@@ -1363,7 +1633,11 @@ export class SyncEngine {
   onHidden(): void {
     this.pauseCandidateAt = 0;
     this.unmeasured = false; // R5 (v2): the start after the return is another one
+    this.replaying = null;
     this.last = null;
+    this.lastTick = null;
+    const q = this.measuring; // v2: a start under way
+    if (q && q.away === null) q.away = this.mono();
   }
 
   // ---------------------------------------------------------------- inputs
@@ -1508,6 +1782,7 @@ export class SyncEngine {
   private playV2(p: Commanded, pos: number, replay: boolean): void {
     const st = p.state();
     const t = this.ownTime(p);
+    const from = this.found(p, st, t);
     const s = this.shared!;
     const cold = st === PS.CUED || st === PS.UNSTARTED || st === PS.ENDED;
     const paused = st === PS.PAUSED;
@@ -1518,12 +1793,15 @@ export class SyncEngine {
     const seek = (cold && !(pos === 0 && this.atBeginning(st, t))) || (paused && replay);
     const kind: StartKind | null = cold ? "cold" : paused ? (replay ? "resumeSeek" : this.resumeKind()) : null;
     const lead = kind ? Math.min(cold ? this.coldLead(st) : this.est[kind].value(), SYNC_V2.maxLead) : 0;
-    const learned = kind !== null && this.est[kind].learned;
-    this.commit({ playing: true, pos }, undefined, lead, { ver: SYNC_V2.version, kind, lead: lead * 1000, learned });
+    const ended = this.atEnd(st);
+    const learned = kind !== null && (ended ? this.replayEst : this.est[kind]).learned;
+    const note: StartNote = { ver: SYNC_V2.version, kind, lead: lead * 1000, learned };
+    if (ended) note.replay = true;
+    this.commit({ playing: true, pos }, undefined, lead, note);
     this.playAttempts = 0;
     if (seek) p.seek(pos, "own:place");
     if (kind) {
-      this.beginStart("own", kind, seek ? pos : null, lead, { st, t });
+      this.beginStart("own", kind, seek ? pos : null, lead, from);
       this.lastStart = { by: "own", kind, seekTo: seek ? pos : null, miss: null, lead };
     }
     p.play("own:start");
@@ -1619,15 +1897,20 @@ export class SyncEngine {
         this.o.trace?.({ type: "effect", eventId: w.eventId, state: st, mono: now });
       }
     }
+    const loading = this.bufferingSince;
     if (st === PS.BUFFERING) {
       if (prev !== PS.BUFFERING) this.bufferingSince = this.mono();
     } else this.bufferingSince = 0;
+    if (this.v2) {
+      if (st === PS.BUFFERING || st === PS.PLAYING) this.loadSince ??= 0;
+      if (st === PS.CUED || st === PS.PLAYING) this.cueing = false; // from now on it answers for this video
+    }
     const p = this.player;
     const s = this.shared;
     if (!p || !s) return;
 
     if (st !== PS.PAUSED) this.pauseCandidateAt = 0;
-    else this.aligning = null; // R5 (v2): paused on the way: that seek is not timed any more
+    else this.aligning = this.replaying = null; // R5 (v2): paused on the way: that seek, or start, is not timed any more
 
     if (st === PS.PLAYING) {
       const m0 = this.mono();
@@ -1636,11 +1919,12 @@ export class SyncEngine {
       if (this.playIssuedAt) this.learn("start", m0 - this.playIssuedAt);
       this.seekIssuedAt = 0;
       this.playIssuedAt = 0;
+      this.startShown(p, m0, loading);
       const started = this.startIssued;
       if (started) {
         // H3 (v2): each kind of start learns only from its own starts (R1: after a seek, by how it went)
         this.startIssued = null;
-        this.learnStart(started, m0 - started.mono);
+        this.learnStart(started, m0 - started.mono, this.wasAway(started, loading));
       }
       this.lastSeek = null; // R1 (v2): it plays: whatever a seek left to load is loaded
       if (this.unplayed) this.last = null; // R6 (v2): wherever it comes up first, nobody scrubbed there
@@ -1721,8 +2005,11 @@ export class SyncEngine {
   onAutoplayBlocked(): void {
     if (!this.v2) return;
     const mono = this.mono();
-    const s = this.startIssued;
+    const r = this.replaying; // of a start from the end of the video YouTube has said PLAYING before that
+    const s = this.startIssued ?? r;
     if (s && s.rec.blocked === null) s.rec.blocked = mono - s.mono;
+    if (r) r.rec.skipped = "refused";
+    this.replaying = null;
     const p = this.player;
     this.o.trace?.({ type: "blocked", cur: p && p.ready() ? this.shownTime(p) : null, room: this.roomPosition(), mono });
   }
@@ -1748,6 +2035,7 @@ export class SyncEngine {
   // ------------------------------------------------------------ periodic
   /** Call every ~250 ms. Detects scrubbing, corrects drift, detects blocked autoplay. */
   tick(): void {
+    if (this.v2) this.readStart();
     const p = this.player;
     const s = this.shared;
     if (!p || !p.ready() || !s || !s.videoId) {
@@ -1845,6 +2133,7 @@ export class SyncEngine {
         // R5 (v2): it moved in real time since the last tick, so its time can be trusted
         const steady = L !== null && L.st === PS.PLAYING && Math.abs(t - L.t - (m - L.m) / 1000) <= STEADY_S;
         if (this.v2 && steady) {
+          this.replayDone(t, m);
           this.alignDone(s, t, m);
           if (!atEnd && this.shareStart(p, s, t)) return;
         }
@@ -1880,6 +2169,8 @@ export class SyncEngine {
           const sentTo = this.rec?.seekTo ?? null;
           const early = sentTo !== null && Math.abs(t - sentTo) <= LATENCY.pausedAlign && t > target;
           this.endStart("retry"); // v2: a retried start is not timed
+          // v2: but still measured (its time is that of the reading this same check took)
+          if (this.measuring) this.measuring.rec.retries.push(this.checked - this.measuring.mono);
           const tried = this.tried;
           if (Math.abs(t - target) > 0.5 && !early) p.seek(target, tried ? "tick:retry" : "tick:place");
           p.play(tried ? "tick:retry" : "tick:start");
@@ -1948,10 +2239,15 @@ export class SyncEngine {
           // Where the sender seeks too (a cued player, a replay), this phone's own latency aims
           // its seek only when both have learned theirs: if either page is new, a difference
           // between them says nothing about the phones. A phone that joins later goes by its
-          // own as soon as it has one.
-          if (!this.est[n.kind].learned || (!joins && !n.learned)) lead[n.kind] = n.lead / 1000;
+          // own as soon as it has one. A start from the end of the video and a first load are two
+          // different things: there each phone goes by its own, learned or not.
+          const ended = this.atEnd(st);
+          const alike = ended === (n.replay === true);
+          const mine = ended ? this.replayEst : this.est[n.kind];
+          if (alike && (!mine.learned || (!joins && !n.learned))) lead[n.kind] = n.lead / 1000;
         }
         const own = this.ownTime(p);
+        const from = this.found(p, st, own);
         const plan = planStart({
           st,
           // without a note (another version) everything is as before R5: that phone starts from what its player still shows
@@ -1965,8 +2261,9 @@ export class SyncEngine {
           atBeginning: this.atBeginning(st, own),
         });
         if (plan.seekTo !== null) p.seek(plan.seekTo, `${by}:place`);
-        const sender = n ? { kind: n.kind, lead: n.lead, learned: n.learned } : null;
-        this.beginStart("remote", plan.kind, plan.seekTo, lead[plan.kind], { st, t: own }, sender);
+        const sender: StartRecord["sender"] = n ? { kind: n.kind, lead: n.lead, learned: n.learned } : null;
+        if (sender && n?.replay) sender.replay = true;
+        this.beginStart("remote", plan.kind, plan.seekTo, lead[plan.kind], from, sender);
         this.lastStart = { by: "remote", ...plan, lead: lead[plan.kind] };
       } else if (this.startComp() && st === PS.PAUSED) {
         const goal = target + this.startLead;

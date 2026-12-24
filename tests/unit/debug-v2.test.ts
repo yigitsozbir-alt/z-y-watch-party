@@ -643,8 +643,10 @@ describe("two phones in v2: the start after a seek (R1, R3)", () => {
       "leadMs",
       "resumeMs",
       "playingMs",
+      "retriesMs",
       "slow",
       "pool",
+      "notLearned",
       "end",
       "blockedMs",
       "sender",
@@ -654,6 +656,7 @@ describe("two phones in v2: the start after a seek (R1, R3)", () => {
       "stopMs",
       "leftMs",
       "agreed",
+      "progress",
     ]);
     expect(starts[0]).toEqual({
       at: expect.any(Number),
@@ -667,8 +670,10 @@ describe("two phones in v2: the start after a seek (R1, R3)", () => {
       leadMs: 250,
       resumeMs: 250,
       playingMs: 250,
+      retriesMs: [],
       slow: false,
       pool: "resume",
+      notLearned: null,
       end: "playing",
       blockedMs: null,
       sender: null,
@@ -678,6 +683,10 @@ describe("two phones in v2: the start after a seek (R1, R3)", () => {
       stopMs: null,
       leftMs: null,
       agreed: true,
+      progress: [
+        { atMs: 0, loadedFraction: null, tickDelayMs: null },
+        { atMs: 250, loadedFraction: null, tickDelayMs: null },
+      ],
     });
     expect(ja.v2!.current).toBe(true);
     expect(starts[1]).toMatchObject({ kind: "resume", lastSeek: { type: "app", sinceMs: 100 }, windowMs: 0, playingMs: 850, slow: true, pool: "afterSeek" });
